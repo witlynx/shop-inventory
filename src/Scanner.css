@@ -1,4 +1,4 @@
-/* SKU Scanner · Phase 2.5
+/* SKU Scanner · Phase 3.5.1
    Tested in Chromium at simulated phone sizes. */
 .sku-app {
   --bg: #0b1215;
@@ -589,4 +589,631 @@
   .sku-pad output { font-size: 28px; }
   .sku-keys { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; }
   .sku-app .sku-keys button { padding: 4px; }
+}
+
+.sku-app .sku-restock {
+  color: var(--ink);
+  background: #20393a;
+  border-color: #517c74;
+}
+.sku-app .sku-restock svg { color: var(--accent); }
+.sku-target.is-wide {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  outline: 3px solid var(--amber);
+  outline-offset: -4px;
+  box-shadow: none;
+}
+.sku-target.is-wide::after { display: none; }
+
+/* Receiving review. The dialog owns scrolling, including on long manifests. */
+.sku-batch {
+  --part-size: clamp(60px, 17vw, 80px);
+  min-width: 0;
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.sku-batch > .sku-hint { font-size: 15px; }
+.sku-batch-line {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid #3e5157;
+  border-radius: 17px;
+  background: #19272c;
+  gap: 11px;
+  scroll-margin-block: 8px;
+}
+.sku-batch-line:focus-within { border-color: #72958c; }
+.sku-batch-part {
+  display: grid;
+  grid-template-columns: var(--part-size) minmax(0, 1fr) 48px;
+  align-items: start;
+  gap: 10px;
+}
+.sku-batch-part .sku-thumb {
+  width: var(--part-size);
+  height: var(--part-size);
+  border-radius: 11px;
+}
+.sku-batch-part .sku-placeholder {
+  background: #21343a;
+  color: #9bb3b9;
+  border: 1px solid #41555b;
+  border-radius: inherit;
+}
+.sku-batch-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  min-width: 0;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.sku-batch-identity > strong,
+.sku-batch-identity > small {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+.sku-batch-identity > strong {
+  font-size: clamp(16px, 4.3vw, 18px);
+  font-weight: 750;
+  letter-spacing: -.015em;
+}
+.sku-batch-identity > span:not(.sku-model) {
+  font-size: 14px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.sku-batch-identity .sku-model {
+  max-width: 100%;
+  margin: 0;
+  padding: 3px 7px;
+  font-weight: 650;
+}
+.sku-batch-identity > small { font-size: 14px; }
+.sku-app .sku-remove {
+  color: var(--dim);
+  background: transparent;
+  border-color: #475c62;
+}
+.sku-app .sku-remove:active:enabled {
+  color: var(--red);
+  border-color: var(--red);
+  background: #402b2e;
+}
+
+/* Keep native model and bin selection. The full selected name wraps above. */
+.sku-destination {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+.sku-destination select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 52px;
+  padding: 10px;
+  border: 1px solid #779399;
+  border-radius: 11px;
+  font: inherit;
+  font-size: 16px;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  background-color: var(--bg);
+  cursor: pointer;
+  touch-action: manipulation;
+  scroll-margin-block: 10px 42px;
+}
+.sku-destination select:has(option[value=""]:checked) {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+.sku-destination option { color: var(--ink); background: var(--bg); }
+.sku-batch-line > .sku-warn,
+.sku-batch-line > .sku-bad,
+.sku-batch > [role="alert"] {
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 14px;
+  line-height: 1.4;
+  background: #352e21;
+}
+.sku-batch-line > .sku-bad,
+.sku-batch > .sku-bad { background: #3c292d; }
+.sku-unmatched {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 11px;
+  background: #2b2820;
+  border: 1px solid #856b3c;
+  border-radius: 12px;
+}
+.sku-unmatched p { font-size: 14px; }
+.sku-batch-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sku-unmatched .sku-batch-options { margin-top: 4px; }
+.sku-app .sku-batch-options button {
+  min-height: 52px;
+  padding-inline: 8px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.sku-batch-options [aria-pressed="true"] {
+  color: var(--amber);
+  background: #483919;
+  border-color: var(--amber);
+  box-shadow: inset 0 0 0 1px var(--amber);
+}
+.sku-batch-options [aria-pressed="true"]::before {
+  content: "";
+  width: 10px;
+  height: 6px;
+  flex: none;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-2px) rotate(-45deg);
+}
+
+/* Show the whole stock calculation, even for repeated lines in one bin. */
+.sku-batch-change {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid #3e5157;
+  padding-top: 10px;
+}
+.sku-batch-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.sku-batch-preview small { font-size: 14px; }
+.sku-batch-preview strong {
+  font-size: clamp(20px, 5.5vw, 24px);
+  font-weight: 750;
+}
+.sku-batch-preview svg { vertical-align: -.04em; }
+.sku-batch-qty {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+  max-width: 100%;
+  margin-left: auto;
+  font-size: 15px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.sku-app .sku-batch-qty input {
+  width: 90px;
+  min-height: 54px;
+  padding: 8px 6px;
+  border-radius: 12px;
+  font-size: 21px;
+  font-weight: 750;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  caret-color: var(--accent);
+  scroll-margin-block: 12px 68px;
+}
+.sku-batch-qty input::placeholder { color: var(--dim); font-size: 16px; opacity: 1; }
+.sku-batch-qty input:focus { border-color: var(--accent); }
+.sku-app .sku-batch-qty input[aria-invalid="true"] {
+  color: var(--red);
+  border-color: var(--red);
+  background: #352328;
+}
+.sku-batch-qty input:disabled,
+.sku-destination select:disabled { opacity: .65; cursor: default; }
+
+/* Keep confirmation after the list so it never covers an input or warning. */
+.sku-app .sku-batch-add {
+  min-height: 56px;
+  color: var(--accent);
+  background: #142925;
+  border: 1px dashed #64978a;
+  scroll-margin-block: 12px;
+}
+.sku-batch-summary {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  gap: 10px;
+  text-align: center;
+}
+.sku-batch-summary > p { font-size: 16px; font-weight: 650; }
+.sku-batch-summary > .sku-good { font-size: 19px; font-weight: 750; }
+.sku-batch-summary > small { font-size: 14px; }
+.sku-app .sku-batch-summary .sku-confirm { min-height: 68px; }
+.sku-app .sku-batch > button:not(.sku-batch-add) {
+  min-height: 52px;
+  background: transparent;
+  color: var(--dim);
+  border-color: #50646b;
+}
+
+/* Drafts and outstanding receipts in Connection & queue. */
+.sku-drafts {
+  min-width: 0;
+  padding-block: 12px;
+  border-block: 1px solid var(--line);
+  gap: 10px;
+}
+.sku-drafts > strong { color: var(--amber); }
+.sku-drafts > div {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #42575d;
+  border-radius: 15px;
+  background: #19272c;
+  gap: 9px;
+}
+.sku-drafts small { font-size: 14px; font-variant-numeric: tabular-nums; }
+.sku-drafts .sku-batch-options button:first-child {
+  background: #143c32;
+  border-color: #407a67;
+  color: var(--accent);
+}
+.sku-drafts .sku-batch-options button:first-child:nth-last-child(3) { grid-column: 1 / -1; }
+.sku-drafts .sku-batch-options button.sku-bad {
+  background: #402b2e;
+  border-color: #a96161;
+  color: var(--red);
+}
+.sku-stack > details {
+  min-width: 0;
+  padding-inline: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.sku-stack > details > summary {
+  min-height: 52px;
+  padding-block: 14px;
+  font-weight: 650;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.sku-stack > details > p {
+  padding-block: 10px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 360px) {
+  .sku-batch { --part-size: 54px; gap: 11px; }
+  .sku-batch-line { padding: 10px; gap: 9px; }
+  .sku-batch-part { gap: 8px; }
+  .sku-batch-identity { gap: 4px 6px; }
+  .sku-batch-change, .sku-batch-qty { gap: 6px; }
+  .sku-app .sku-batch-qty input { width: 78px; font-size: 19px; }
+  .sku-unmatched, .sku-drafts > div { padding: 9px; }
+  .sku-app .sku-batch-options button { padding-inline: 5px; font-size: 15px; }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .sku-batch { --part-size: 56px; gap: 10px; }
+  .sku-batch-line { padding: 10px 12px; gap: 8px; }
+  .sku-batch-change { padding-top: 8px; }
+  .sku-batch-summary { gap: 8px; padding-top: 10px; }
+}
+
+/* Scanner header */
+.sku-brand-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 2px;
+}
+
+.sku-app .sku-catalog-brief {
+  display: block;
+  max-width: 100%;
+  color: var(--dim);
+  font-size: clamp(12px, 3.35vw, 14px);
+  font-weight: 500;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  text-wrap: balance;
+}
+
+.sku-app .sku-catalog-brief.sku-warn {
+  color: var(--amber);
+}
+
+/* Keep the connection button accessible beside the catalog status. */
+.sku-brand-stack + .sku-sync {
+  flex: 0 0 auto;
+  max-width: 48%;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+
+/* Catalog and photo cache section inside Connection & queue */
+.sku-catalog {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* Catalog count and last successful sync */
+.sku-catalog-pill {
+  justify-self: center;
+  max-width: 100%;
+  padding: 6px 12px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid #40565d;
+  border-radius: 20px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+
+.sku-app .sku-catalog-pill.sku-warn {
+  color: var(--amber);
+  background: #352e21;
+  border-color: #856b3c;
+}
+
+/* Offline notices, synchronization errors and storage warnings */
+.sku-catalog > small {
+  display: block;
+  font-size: 14px;
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+
+.sku-app .sku-catalog > small.sku-warn {
+  color: var(--amber);
+}
+
+/* Shared cache action controls */
+.sku-app .sku-catalog-sync,
+.sku-app .sku-clear-photos {
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.25;
+  touch-action: manipulation;
+  scroll-margin-block: 8px;
+}
+
+/* Manual catalog synchronization */
+.sku-app .sku-catalog-sync {
+  background: #143c32;
+  color: var(--accent);
+  border-color: #326e59;
+}
+
+.sku-app .sku-catalog-sync svg {
+  flex-shrink: 0;
+}
+
+/* IndexedDB photo storage statistics */
+.sku-app .sku-cache-stats {
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 15px;
+  font-weight: 550;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  text-wrap: balance;
+}
+
+/* Secondary action for clearing downloaded photos */
+.sku-app .sku-clear-photos {
+  background: transparent;
+  color: var(--red);
+  border-color: #75474a;
+}
+
+.sku-app .sku-clear-photos:active:enabled {
+  background: #402b2e;
+  border-color: #a96161;
+}
+
+/* Disabled, offline and busy states */
+.sku-app .sku-catalog-sync:disabled,
+.sku-app .sku-clear-photos:disabled {
+  opacity: 1;
+  background: var(--panel);
+  border-color: var(--line);
+  color: var(--dim);
+  cursor: default;
+}
+
+.sku-app .sku-clear-photos:disabled {
+  cursor: progress;
+}
+
+/* Desktop and mouse interaction */
+@media (hover: hover) and (pointer: fine) {
+  .sku-app .sku-catalog-sync:enabled:hover {
+    background: #194b3e;
+    border-color: var(--accent);
+  }
+
+  .sku-app .sku-clear-photos:enabled:hover {
+    background: #402b2e;
+    border-color: #a96161;
+  }
+}
+
+/* ==========================================================
+   Progressive thumbnail loading
+   Preserve the existing square thumbnail geometry.
+   ========================================================== */
+
+.sku-placeholder.is-loading {
+  background: #172b2d;
+  color: #a6cfc4;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.sku-placeholder.is-loading svg {
+  width: 28px;
+  height: 28px;
+  opacity: .75;
+}
+
+/* Animate only the icon to minimize mobile rendering overhead. */
+@keyframes sku-photo-pulse {
+  0%,
+  100% {
+    opacity: .35;
+  }
+
+  50% {
+    opacity: .95;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sku-placeholder.is-loading svg {
+    animation: sku-photo-pulse 1.4s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sku-placeholder.is-loading svg {
+    animation: none;
+    opacity: .75;
+  }
+}
+
+/* Smaller thumbnails inside Batch Restock */
+.sku-batch-part .sku-placeholder.is-loading {
+  background: #172b2d;
+  color: #a6cfc4;
+  border-color: #41555b;
+}
+
+.sku-batch-part .sku-placeholder.is-loading svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* ==========================================================
+   Compact mobile layouts
+   ========================================================== */
+
+@media (max-width: 360px) {
+  .sku-brand-stack {
+    gap: 2px;
+  }
+
+  .sku-app .sku-catalog-brief {
+    font-size: 12px;
+    line-height: 1.25;
+  }
+
+  .sku-app .sku-brand-stack:has(.sku-catalog-brief) + .sku-sync {
+    padding-inline: 7px;
+    gap: 5px;
+    font-size: 13px;
+  }
+
+  .sku-catalog {
+    padding: 10px;
+    gap: 8px;
+    border-radius: 14px;
+  }
+
+  .sku-catalog-pill {
+    padding: 6px 8px;
+    font-size: 13px;
+  }
+
+  .sku-app .sku-cache-stats {
+    padding-top: 9px;
+    font-size: 14px;
+  }
+
+  .sku-app .sku-catalog-sync,
+  .sku-app .sku-clear-photos {
+    min-height: 50px;
+    padding-inline: 8px;
+    font-size: 15px;
+  }
+
+  .sku-catalog > small {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 340px) {
+  .sku-brand-stack:has(.sku-catalog-brief) + .sku-sync svg {
+    display: none;
+  }
+
+  .sku-catalog-pill {
+    padding-inline: 6px;
+  }
+}
+
+/* Preserve camera space on short landscape screens. */
+@media (max-height: 520px) and (orientation: landscape) {
+  .sku-brand-stack {
+    gap: 1px;
+  }
+
+  .sku-app .sku-catalog-brief {
+    font-size: 12px;
+    line-height: 1.2;
+  }
+
+  .sku-catalog {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .sku-catalog-pill {
+    padding-block: 5px;
+    font-size: 13px;
+  }
+
+  .sku-app .sku-cache-stats {
+    padding-top: 8px;
+    font-size: 14px;
+  }
+
+  .sku-app .sku-catalog-sync,
+  .sku-app .sku-clear-photos {
+    min-height: 48px;
+    padding-block: 8px;
+  }
 }
