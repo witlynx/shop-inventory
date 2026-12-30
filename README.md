@@ -1,14 +1,15 @@
-# SKU Scanner
+# Shop Inventory
 
-Mobile PWA for scanning 5-digit SKUs, searching parts, and managing inventory in Google Sheets.
+Mobile PWA for browsing inventory, scanning 5-digit SKUs, and updating stock in Google Sheets.
 
 ## Features
-- **Local OCR Scanner:** Reads single 5-digit SKUs (`12345` or `#12345#`) and multi-item packing slips via phone camera using `Tesseract.js`.
-- **Fast Offline Catalog:** Syncs inventory tabs into IndexedDB for instant local search by SKU, part name, model tab, or bin location.
-- **Photo Previews & Cache:** Displays Google Drive part thumbnails immediately and caches them locally in IndexedDB.
-- **Stock Updates & Batch Restock:** Deducts stock (`Repair`, `Order Shipped`), processes multi-SKU restock slips, and queues offline changes safely.
+- **Catalog & Categories:** Browse items by sheet tab and category, or search locally by SKU, name, tab, or bin location.
+- **Pick Cart:** Collect items into a bin-sorted pick list, check off picked items, and confirm batch changes (`Repair`, `Shipped`, `Restock`) in one step.
+- **Local OCR Scanner:** Read single 5-digit SKUs (`12345` or `#12345#`) and multi-item packing slips via phone camera using `Tesseract.js`.
+- **Offline Catalog & Photo Cache:** Syncs inventory tabs and item thumbnails into IndexedDB for fast offline lookups, lazy photo loading, and queued restock slips.
+- **Responsive Layout:** Adapts from mobile phones to multi-column tablet and desktop grids.
 
 ## Usage
-1. Open the app on your phone and tap **Connect** to enter your `SCANNER_KEY`.
-2. Wait for the local catalog to sync, then search by keyword/SKU or point the camera at a label.
-3. Tap **Find SKU** to view bin locations and deduct stock, or **Restock** to scan single boxes and packing slips.
+1. Open the app on your phone, tap **Connection & queue**, and enter your `ACCESS_KEY`.
+2. Browse groups in **Catalog**, search by keyword or SKU, or switch to **Scan** to read a label or packing slip.
+3. Update stock directly on an item card or add multiple items to **Cart** to pick by bin location.

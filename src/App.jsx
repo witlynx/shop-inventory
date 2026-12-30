@@ -1,8 +1,8 @@
-import Scanner from "./Scanner";
+import ShopInventory from "./ShopInventory";
 
 function App() {
   return (
-    <Scanner />
+    <ShopInventory />
   )
 }
 

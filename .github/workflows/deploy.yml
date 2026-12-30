@@ -1,4 +1,4 @@
-name: Deploy SKU Scanner to GitHub Pages
+name: Deploy Shop Inventory to GitHub Pages
 
 on:
   push:

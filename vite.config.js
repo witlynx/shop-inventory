@@ -10,7 +10,7 @@ export default defineConfig(async ({ command }) => {
   }
 
   return {
-    base: "/sku-scanner/",
+    base: "/shop-inventory/",
     plugins,
     server: {
       host: true,

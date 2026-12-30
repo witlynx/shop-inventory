@@ -1,19 +1,16 @@
-// SKU Scanner 3.5.1 · React, Vite, Tesseract.js · Uses the v3.5.1 CSS and photos_batch backend.
-// Photo misses share a 40 ms window, with up to 15 Drive thumbnails per POST.
-// Warm reads bypass the window. Real device latency depends on storage, decoding and paint.
-// The catalog and public Drive thumbnails are disposable IndexedDB copies, separate from writes.
-// Catalog reads can be stale. Sheets validates every stock mutation. Refresh after external edits.
-// The cache is local to this browser profile. Forgetting the key locks the UI but does not erase site data.
-// Tested in Chromium with synthetic camera frames and simulated Sheets. Verify real labels on device.
-// Restock reads the visible frame. Only confirmed batches sync automatically, including after reload.
-// Saved drafts require review. Single-card changes use the existing online confirmation and retry flow.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+// Shop Inventory 4.2.0 · React + Vite + Tesseract.js
+// Pair with the 4.2 Apps Script and CSS. Only confirmed receiving slips auto-sync.
+// A pending cart is immutable. Check its IDs before explicit retry or cancellation.
+// The server closes cancelled IDs under the same lock as normal stock writes.
+// Each catalog row carries its latest server stockSeq, including on disk.
+// Forgetting the session key hides operational details but retains pending work.
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createWorker, PSM } from "tesseract.js";
-import "./Scanner.css";
+import "./ShopInventory.css";
 
 const ENDPOINT = import.meta.env.VITE_GOOGLE_SCRIPT_URL;
 
-const SCOPE = "sku-scanner:v1:" + ENDPOINT;
+const SCOPE = "inv-scanner:v1:" + ENDPOINT;
 const REVIEW_BELOW = 80; // Pilot setting, not a probability. Tune with real labels.
 const DIGITS = /^[0-9]{5}$/;
 const isEndpoint = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(ENDPOINT);
@@ -26,6 +23,10 @@ function parseSku(text) {
 const MAX_DELTA = 500;
 const MAX_LINES = 30;
 const RECEIVING = SCOPE + ":receiving:v1";
+const PICK_DB = SCOPE + ":pick-cart:v1";
+const SINGLE_DB = SCOPE + ":single:v1";
+const PickContext = createContext(null);
+const PAGE_SIZE = 30;
 const stockAmount = text => /^[1-9]\d{0,2}$/.test(text) && Number(text) <= MAX_DELTA
   ? Number(text) : null;
 
@@ -63,6 +64,9 @@ function manifestRows(data) {
     line.trim().split(/\s+/).map(text => ({ text, confidence: data.confidence })));
 }
 
+const MEASUREMENT = /^(?:kg|g|mm|cm|m|lb|lbs|oz|v|w|ah|pcs)\.?$/i;
+const quantityLabel = /^(?:qty|quantity)\.?$/i;
+
 function parseManifest(data) {
   const rows = [];
   for (const words of manifestRows(data)) {
@@ -73,8 +77,13 @@ function parseManifest(data) {
       const { text, word } = cells[i];
       const sku = parseSku(text);
       if (!sku) continue;
-      const prev = cells[i - 1], next = cells[i + 1], tail = cells[i + 2];
-      const left = prev?.text || "", right = next?.text || "";
+      const prev = cells[i - 1], left = prev?.text || "";
+      if (/^(?:invoice|reference|order|phone|total|date|zip|tracking|qty|quantity)$/i.test(left)) continue;
+      const labeled = quantityLabel.test(cells[i + 1]?.text || "");
+      const offset = labeled ? 2 : 1;
+      const next = cells[i + offset], tail = cells[i + offset + 1];
+      const right = next?.text || "";
+      if (MEASUREMENT.test(next?.text || "")) continue;
       const box = word.bbox, last = prev?.word.bbox;
       const closeSlash = left === "/" && last && box && box.x0 - last.x1 < (box.y1 - box.y0) * 0.16;
       // OCR can split a longer number at an almost imperceptible gap.
@@ -89,10 +98,15 @@ function parseManifest(data) {
       const onRight = !box || !q || word === next.word || (
         q.x0 >= box.x1 && Math.abs((box.y1 + box.y0) - (q.y1 + q.y0)) <=
           0.9 * Math.max(box.y1 - box.y0, q.y1 - q.y0));
-      const integer = onRight && /^\d{1,4}$/.test(right) && !/^[.,/\\]/.test(tail?.text || "") &&
-        !/^(?:x|×)$/i.test(tail?.text || "");
+      // Only a nearby standalone integer may be inferred without a quantity label.
+      const suffix = tail?.text || "";
+      const tooFar = !labeled && box && q && q.x0 - box.x1 > 18 * (box.y1 - box.y0);
+      const integer = onRight && !tooFar && /^\d{1,4}$/.test(right) &&
+        !MEASUREMENT.test(suffix) && !/^[.,/\\]/.test(suffix) &&
+        !/^(?:x|×|\d{1,4})$/i.test(suffix);
       const amount = integer ? String(Number(right)) : "";
-      const unsure = [word, ...(integer ? [next.word] : [])].some(w =>
+      const unsure = (labeled && !integer) || (!integer && /^\d/.test(right)) ||
+        [word, ...(integer ? [next.word] : [])].some(w =>
         !Number.isFinite(w.confidence) || w.confidence < REVIEW_BELOW);
       rows.push({ sku, amount, unsure });
     }
@@ -116,10 +130,13 @@ function problem(message, code, retryable = false) {
   return Object.assign(new Error(message), { code, retryable });
 }
 
+const validSequence = n => Number.isSafeInteger(n) && n > 0;
+const matchingSequence = (data, receipt) => validSequence(data.stockSeq) && receipt.stockSeq === data.stockSeq;
+
 // URLSearchParams enables a simple form POST. Never use no-cors: we need the receipt.
 async function request(fields, key, controller) {
   if (!isEndpoint) throw problem("Check the Apps Script /exec URL.", "CONFIG");
-  if (!key) throw problem("Enter your scanner key.", "AUTH");
+  if (!key) throw problem("Enter your access key.", "AUTH");
   const timeout = setTimeout(() => controller.abort(), fields.action === "sync_all" ? 90000 : 25000);
   try {
     const response = await fetch(ENDPOINT, {
@@ -140,9 +157,11 @@ async function request(fields, key, controller) {
         data.retryable === true);
       if (fields.action === "adjust" && data.code === "NEGATIVE") {
         if (data.eventId !== fields.eventId || data.sku !== fields.sku ||
-            data.sheetName !== fields.sheetName || data.row !== fields.row) {
+            !sameTarget(data, fields)) {
           throw problem("Unmatched stock rejection.", "PROTOCOL", true);
         }
+        if (!validSequence(data.stockSeq)) throw problem("Missing stock sequence.", "PROTOCOL", true);
+        error.stockSeq = data.stockSeq;
         error.quantity = isNonnegativeInt(data.quantity) ? data.quantity : null;
       }
       throw Object.assign(error, { rejectedByServer: true, eventId: data.eventId, sku: data.sku });
@@ -150,12 +169,14 @@ async function request(fields, key, controller) {
     const identity = fields.action === "search" ? "query" : "sku";
     const matches = fields.action === "sync_all" ? Array.isArray(data?.rows) :
       fields.action === "photos_batch" ? Array.isArray(data?.photos) :
-      fields.action === "photo" ? data?.imageUrl === fields.imageUrl && data?.sku === fields.sku &&
-        data?.sheetId === fields.sheetId && data?.row === fields.row :
       fields.action === "batch_lookup" ? JSON.stringify(data?.skus) === fields.skus :
-      fields.action === "batch_restock" ? Array.isArray(data?.receipts) : data?.[identity] === fields[identity];
+      fields.action === "batch_restock" || fields.action === "batch_adjust" ?
+        Array.isArray(data?.receipts) : data?.[identity] === fields[identity];
     if (data?.ok !== true || data.action !== fields.action || !matches) {
       throw problem("Update the Apps Script deployment.", "PROTOCOL");
+    }
+    if (fields.action !== "photos_batch" && !validSequence(data.stockSeq)) {
+      throw problem("Deploy Shop Inventory 4.2 before updating stock.", "PROTOCOL");
     }
     return data;
   } catch (error) {
@@ -170,10 +191,18 @@ async function request(fields, key, controller) {
 const destinationKey = m => m.sheetId + ":" + m.row;
 const targetFields = ["sheetName", "sheetId", "row", "binSnapshot"];
 
+function validBinSnapshot(text) {
+  if (typeof text !== "string") return false;
+  try {
+    const bins = JSON.parse(text);
+    return Array.isArray(bins) && bins.every(v => typeof v === "string") && JSON.stringify(bins) === text;
+  } catch { return false; }
+}
+
 function validDestination(m) {
   return typeof m.sheetName === "string" && !!m.sheetName.trim() &&
     isNonnegativeInt(m.sheetId) && Number.isSafeInteger(m.row) && m.row > 1 &&
-    typeof m.binSnapshot === "string";
+    validBinSnapshot(m.binSnapshot);
 }
 
 function validBatch(items) {
@@ -198,21 +227,19 @@ async function batchLookup(skus, key, job) {
         ![m.title, m.bin, m.stockIssue, m.photoUrl].every(v => typeof v === "string") ||
         !(isNonnegativeInt(m.quantity) || (m.quantity === null && m.stockIssue))) throw bad();
     seen.add(destinationKey(m));
-    choices.get(m.sku).push(m);
+    choices.get(m.sku).push({ ...m, stockSeq: data.stockSeq });
   }
   const missing = skus.filter(sku => !choices.get(sku).length);
   if (missing.length !== data.notFound.length || !missing.every(s => data.notFound.includes(s))) throw bad();
   return choices;
 }
 
-// The two durable write queues keep their original databases and schemas.
 // This database contains disposable read data only. Never store SCANNER_KEY here.
 const CACHE_DB = SCOPE + ":catalog:v1";
 const CATALOG_TTL = 15 * 60 * 1000;
 const PHOTO_LIMIT = 3; // Concurrent HTTP batches, including across tabs with Web Locks.
 const PHOTO_BATCH_SIZE = 15;
 const PHOTO_BATCH_DELAY = 40;
-const PHOTO_SMALL_GRID = 8; // Treat up to four two-column rows as one visible group.
 const PHOTO_RESERVE = 8 * 1024 * 1024;
 const DRIVE_IMAGE = /^https:\/\/drive\.google\.com\/thumbnail\?id=[A-Za-z0-9_-]{1,256}&sz=w600(?:&resourcekey=[A-Za-z0-9_-]{1,256})?$/;
 const CatalogContext = createContext(null);
@@ -221,7 +248,7 @@ const idb = req => new Promise((resolve, reject) => {
   req.onerror = () => reject(req.error);
 });
 
-function cacheDatabase() {
+function cacheDatabase(name = CACHE_DB) {
   let opening, connection, generation = 0;
   function close() {
     generation++;
@@ -232,10 +259,15 @@ function cacheDatabase() {
     if (opening) return opening;
     const version = generation;
     opening = new Promise((resolve, reject) => {
-      const req = indexedDB.open(CACHE_DB, 1);
+      const req = indexedDB.open(name, 1);
       let blocked = false;
       req.onupgradeneeded = () => {
         const db = req.result;
+        if (name === SINGLE_DB) { db.createObjectStore("single"); return; }
+        if (name === PICK_DB) {
+          db.createObjectStore("cart");
+          return;
+        }
         db.createObjectStore("meta");
         db.createObjectStore("catalog", { keyPath: ["sheetId", "row"] })
           .createIndex("position", "position", { unique: true });
@@ -303,6 +335,7 @@ function parseBins(row) {
 function checkSnapshot(data) {
   const { rows, index, syncedAt } = data;
   const bad = () => problem("Incomplete catalog. The previous copy was kept.", "CATALOG");
+  if (!validSequence(data.stockSeq)) throw bad();
   if (!Array.isArray(rows) || typeof syncedAt !== "string" || !Number.isFinite(Date.parse(syncedAt)) ||
       !index || !Number.isSafeInteger(index.maxMatches) || index.maxMatches < 1 ||
       !Array.isArray(index.titleHeaders) || !index.titleHeaders.every(v => typeof v === "string") ||
@@ -313,6 +346,7 @@ function checkSnapshot(data) {
   }
   const seen = new Set();
   for (const r of rows) {
+    if (!validSequence(r?.stockSeq) || !Number.isInteger(r.titleIndex) || r.titleIndex < -1 || r.titleIndex >= r.values?.length) throw bad();
     if (!r || !validDestination(r) || seen.has(destinationKey(r)) ||
         typeof r.sku !== "string" || (r.sku && !DIGITS.test(r.sku)) ||
         typeof r.hasPhoto !== "boolean" || typeof r.imageUrl !== "string" ||
@@ -321,7 +355,6 @@ function checkSnapshot(data) {
         !r.headers.every(h => typeof h === "string") || !r.values.every(v => typeof v === "string") ||
         !Number.isSafeInteger(r.qtyIndex) || r.qtyIndex < -1 || r.qtyIndex >= r.values.length ||
         !(isNonnegativeInt(r.quantity) || (r.quantity === null && r.stockIssue))) throw bad();
-    try { parseBins(r); } catch { throw bad(); }
     seen.add(destinationKey(r));
   }
 }
@@ -331,10 +364,10 @@ function sameTarget(row, event) {
     targetFields.every(field => row[field] === event[field]);
 }
 
-function withQuantity(row, quantity) {
+function withQuantity(row, quantity, stockSeq) {
   const values = row.values.slice();
   values[row.qtyIndex] = String(quantity);
-  return { ...row, values, quantity, stockIssue: "" };
+  return { ...row, values, quantity, stockSeq, stockIssue: "" };
 }
 
 // Position preserves the original tab order even when Sheet IDs are not sequential.
@@ -379,12 +412,7 @@ function buildIndex(data) {
   function batch(skus) {
     return new Map(skus.map(sku => [sku, (bySku.get(sku) || []).map(i => {
       const r = rows[i];
-      const names = r.headers.map(v => v.trim().replace(/\s+/g, " ").toLowerCase());
-      let title = "";
-      for (const label of index.titleHeaders) {
-        const j = names.indexOf(label.trim().replace(/\s+/g, " ").toLowerCase());
-        if (j >= 0 && r.values[j].trim()) { title = r.values[j].trim(); break; }
-      }
+      const title = partTitle(r);
       return { sku, sheetId: r.sheetId, row: r.row, sheetName: r.sheetName,
         quantity: r.quantity, stockIssue: r.stockIssue, binSnapshot: r.binSnapshot,
         title: title || sku, bin: parseBins(r), photoUrl: r.imageUrl, hasPhoto: r.hasPhoto };
@@ -394,18 +422,20 @@ function buildIndex(data) {
   function patch(changes) {
     for (const change of changes) {
       const i = positions.get(destinationKey(change));
+      if (!validSequence(change.stockSeq)) return false;
+      if (rows[i] && rows[i].stockSeq >= change.stockSeq) continue;
       if (!sameTarget(rows[i], change) || rows[i].qtyIndex < 0 || !isNonnegativeInt(change.quantity)) return false;
     }
     for (const change of changes) {
       const i = positions.get(destinationKey(change));
-      rows[i] = withQuantity(rows[i], change.quantity);
+      if (change.stockSeq <= rows[i].stockSeq) continue;
+      rows[i] = withQuantity(rows[i], change.quantity, change.stockSeq);
       text[i] = terms(rows[i], i);
     }
     return true;
   }
-  return { lookup, batch, patch, keys, count: rows.length };
+  return { lookup, batch, patch, keys, count: rows.length, rows };
 }
-
 
 const emptyUsage = () => ({ count: 0, bytes: 0, epoch: makeId() });
 
@@ -431,9 +461,7 @@ function decodePhoto(data, item) {
   return new Blob([bytes], { type: data.mimeType });
 }
 
-
-// Only Drive thumbnails enter this service. A future bulk action can pass its
-// complete list to ensure(). Identical SKU + URL pairs share one in-flight job.
+// Coalesce matching SKU + URL misses across all visible images.
 function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, publish, rejected }) {
   const tasks = new Map(), queue = [], occupied = new Map();
   let timer = null;
@@ -464,12 +492,6 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
   // Walk index keys rather than loading every Blob. During a catalog swap this
   // runs in the same transaction as the new rows, including the usage totals.
   async function prune(keys, stores) {
-    if (!stores) {
-      const usage = await db.run(["photos", "meta"], "readwrite", s => prune(keys, s));
-      stats(usage);
-      publish("photos");
-      return;
-    }
     const { photos, meta } = stores;
     const previous = await idb(meta.get("usage"));
     const savedKeys = await idb(photos.getAllKeys());
@@ -604,12 +626,11 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
         ]);
         if (token !== generation || !enabled() || current?.epoch !== epoch) return;
         const keys = validKeys();
-        const savedAt = Date.now();
         let changed = false;
         entries.forEach(({ job, blob }, i) => {
           // Live lookup is allowed before the first catalog is available.
           if (keys && !keys.has(job.id)) return;
-          photos.put({ key: job.id, owner: owner(), blob, byteSize: blob.size, savedAt });
+          photos.put({ key: job.id, owner: owner(), blob, byteSize: blob.size });
           if (!old[i]) current.count++;
           current.bytes += blob.size - (old[i]?.byteSize || 0);
           changed = true;
@@ -650,14 +671,26 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
 
     const before = await usageRecord().catch(error => { warn(error); return null; });
     if (!live()) return;
-
     const items = JSON.stringify(pending.map(job => job.item));
     const data = await request({ action: "photos_batch", items }, accessKey, controller);
     if (!live()) return;
     if (data.photos.length !== pending.length) {
       throw problem("Incomplete thumbnail batch.", "PROTOCOL");
     }
-
+    const transient = data.photos.flatMap((photo, i) =>
+      photo?.index === i && !photo.ok && photo.retryable ? [i] : []);
+    if (transient.length && navigator.onLine !== false) {
+      await new Promise(resolve => setTimeout(resolve, 800));
+      if (!live()) return;
+      try {
+        const retry = await request({ action: "photos_batch",
+          items: JSON.stringify(transient.map(i => pending[i].item)) }, accessKey, controller);
+        transient.forEach((i, j) => {
+          if (retry.photos[j]?.index === j) data.photos[i] = { ...retry.photos[j], index: i };
+        });
+      } catch (error) { if (error.code === "AUTH") rejected(error); }
+      if (!live()) return;
+    }
     const entries = [];
     let changed = false, failed = 0;
     pending.forEach((job, i) => {
@@ -691,8 +724,6 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
     if (changed) rejected(problem("A part photo changed.", "CHANGED"));
   }
 
-
-
   // Accumulate visible cache misses for one short window. A continuous scroll
   // cannot postpone the window indefinitely. Never send more than 15 items.
   function pump() {
@@ -718,7 +749,7 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
     }
   }
 
-  function ensure(items, { alreadyChecked = false } = {}) {
+  function ensure(items) {
     return Promise.all(items.map(source => {
       const item = photoItem(source);
       if (!item || !enabled() || clearing) return null;
@@ -727,25 +758,17 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
       const job = { id, item, generation };
       job.promise = new Promise(resolve => { job.resolve = resolve; });
       tasks.set(id, job);
-      // PartImage has already checked the disk before observing visibility.
-      // Standalone ensure() callers still get an immediate warm-cache path.
-      const checked = alreadyChecked ? Promise.resolve(null) : read(item);
-      checked.then(blob => {
-        if (tasks.get(id) !== job) return;
-        if (blob || !enabled() || full || navigator.onLine === false) {
-          finish(job, blob);
-          return;
-        }
+      if (full || navigator.onLine === false) finish(job);
+      else {
         queue.push(job);
         if (timer === null) timer = setTimeout(pump, PHOTO_BATCH_DELAY);
-      });
+      }
       return job.promise;
     }));
   }
   return { read, ensure, prune, clear, cancel, stats, inspect, forget,
     clearedElsewhere() { cancel(); full = false; patch({ photoError: "" }); void inspect(); } };
 }
-
 
 // A verified catalog is scoped to the endpoint and the key that downloaded it.
 // The key itself is retained only in the existing session. A newly entered key
@@ -762,7 +785,7 @@ function createCatalog(accessKey) {
   let current = null, loading = null, nextAttempt = 0, serial = 0, lastRevision;
   let retryTimer, interval, memoryOnly = false;
   const replayJobs = new Set();
-  let state = { count: 0, time: 0, syncing: false, hydrating: !!accessKey, error: "",
+  let state = { count: 0, time: 0, rows: null, syncing: false, hydrating: !!accessKey, error: "",
     photoCount: 0, photoBytes: 0, photoError: "", clearing: false };
   function patch(values) {
     if (!active) return;
@@ -781,7 +804,7 @@ function createCatalog(accessKey) {
   function install(index, meta) {
     memory = index;
     lastRevision = meta.revision;
-    patch({ count: index.count, time: meta.time, error: "" });
+    patch({ eligible: index.keys.size, count: index.count, time: meta.time, rows: index.rows.slice(), error: "" });
   }
   function hint(error) {
     return error?.name === "QuotaExceededError" ?
@@ -808,7 +831,7 @@ function createCatalog(accessKey) {
       else {
         memory = null;
         lastRevision = undefined;
-        patch({ count: 0, time: 0 });
+        patch({ count: 0, time: 0, rows: null });
       }
     } catch (error) { patch({ error: hint(error) }); }
   }
@@ -835,17 +858,20 @@ function createCatalog(accessKey) {
         ({ meta }) => idb(meta.get("snapshot"))).catch(() => null);
       const data = await request({ action: "sync_all", includeIndex: "1" }, accessKey, controller);
       if (!active || controller.signal.aborted) return;
+      if (memory?.rows.some(row => row.stockSeq > data.stockSeq)) { retrySoon(); return; }
+      data.rows = data.rows.map(row => ({ ...row, stockSeq: data.stockSeq }));
       const built = buildIndex(data);
       if (serial !== start) { retrySoon(); return; }
       denied = false;
       const snapshot = { owner, revision: makeId(), count: data.rows.length, time: Date.now(),
-        syncedAt: data.syncedAt, index: data.index };
+        stockSeq: data.stockSeq, syncedAt: data.syncedAt, index: data.index };
       try {
         if (!owner) throw new Error("Storage disabled");
         const usage = await db.run(["meta", "catalog", "photos"], "readwrite", async stores => {
           const { meta, catalog } = stores;
           const previous = await idb(meta.get("snapshot"));
-          if (serial !== start || !active || previous?.revision !== before?.revision) return null;
+          if (serial !== start || !active || previous?.revision !== before?.revision ||
+              (previous?.owner === owner && previous.stockSeq > data.stockSeq)) return null;
           catalog.clear();
           data.rows.forEach((row, position) => catalog.put({ ...row, position }));
           meta.put(snapshot, "snapshot");
@@ -891,7 +917,7 @@ function createCatalog(accessKey) {
   }
 
   // If disk writes fail, never reload an older balance over a confirmed one.
-  // A stale disk copy may be discarded without touching either write queue.
+  // An invalid snapshot leaves durable writes untouched.
   function markDiskStale() {
     if (!owner) return;
     void db.run(["meta"], "readwrite", async ({ meta }) => {
@@ -912,7 +938,7 @@ function createCatalog(accessKey) {
       current?.abort();
       photos.cancel();
     }
-    patch({ count: 0, time: 0, error: reason });
+    patch({ eligible: 0, count: 0, time: 0, rows: null, error: reason });
     if (owner) {
       void db.run(["meta"], "readwrite", async ({ meta }) => {
         const info = await idb(meta.get("snapshot"));
@@ -923,7 +949,7 @@ function createCatalog(accessKey) {
   }
   function rejected(error) {
     if (!enabled()) return;
-    if (error.code === "AUTH") invalidate("Check the scanner access key.", true);
+    if (error.code === "AUTH") invalidate("Check the access key.", true);
     else if (["CHANGED", "STOCK"].includes(error.code)) invalidate("Inventory changed. Refreshing the catalog.");
   }
 
@@ -942,16 +968,26 @@ function createCatalog(accessKey) {
       invalidate("Inventory changed. Refreshing the catalog.");
       return;
     }
+    // The index replaces only changed cards. Publish a stable array snapshot
+    // for browsing without making the grid subscribe to photo progress.
+    if (memory) patch({ rows: memory.rows.slice() });
     if (!owner) return;
     if (memoryOnly) { markDiskStale(); return; }
     void db.run(["meta", "catalog"], "readwrite", async ({ meta, catalog }) => {
       const info = await idb(meta.get("snapshot"));
       if (!info || info.owner !== owner || info.invalid) return null;
       const stored = await Promise.all(changes.map(x => idb(catalog.get([Number(x.sheetId), Number(x.row)]))));
-      const invalid = stored.some((row, i) => !sameTarget(row, changes[i]) ||
-        row.qtyIndex < 0 || !isNonnegativeInt(changes[i].quantity));
-      if (!invalid) stored.forEach((row, i) => catalog.put(withQuantity(row, changes[i].quantity)));
-      meta.put({ ...info, revision: snapshotRevision, invalid }, "snapshot");
+      // A delayed receipt must not replace a newer balance or invalidate a
+      // later, already verified destination in a different browser tab.
+      const fresh = (row, i) => !row || row.stockSeq < changes[i].stockSeq;
+      const invalid = stored.some((row, i) => fresh(row, i) &&
+        (!sameTarget(row, changes[i]) || row.qtyIndex < 0 || !isNonnegativeInt(changes[i].quantity)));
+      if (!invalid) stored.forEach((row, i) => {
+        const x = changes[i];
+        if (fresh(row, i)) catalog.put(withQuantity(row, x.quantity, x.stockSeq));
+      });
+      const stockSeq = Math.max(info.stockSeq, ...changes.map(x => x.stockSeq));
+      meta.put({ ...info, stockSeq, revision: snapshotRevision, invalid }, "snapshot");
       return { invalid, prior: info.revision };
     }).then(result => {
       if (!active || !result) return;
@@ -1055,6 +1091,7 @@ function createCatalog(accessKey) {
   }
   return {
     start, close, refresh, lookup, batch, confirmed, received, rejected, usable, photos,
+    rows: () => state.rows,
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     snapshot: () => state,
   };
@@ -1070,12 +1107,12 @@ function useCatalog(key) {
   return service;
 }
 
-
 function validReceipt(data, items) {
   if (!Array.isArray(data.receipts) || data.receipts.length !== items.length) return false;
   let applied = 0, loggedOnly = 0, replayed = 0;
   for (let i = 0; i < items.length; i++) {
     const x = items[i], r = data.receipts[i];
+    if (!r || !matchingSequence(data, r)) return false;
     if (!r || r.eventId !== x.eventId || r.sku !== x.sku || r.delta !== x.delta ||
         r.capturedAt !== x.capturedAt || r.reason !== "Restock" || r.logOnly !== !!x.logOnly ||
         typeof r.replayed !== "boolean") return false;
@@ -1097,42 +1134,34 @@ function summarize(items) {
     .filter(Boolean).join(" · ");
 }
 
-// Each confirmed slip has its own immutable payload. The v2.5 queue can only send Add.
-async function deliver(item, key, controller, receiving) {
-  if (receiving) {
-    if (!validBatch(item.items)) throw problem("Check the stored restock before syncing.", "STORAGE");
-    const data = await request({ action: "batch_restock", items: JSON.stringify(item.items) }, key, controller);
-    if (!validReceipt(data, item.items)) {
-      throw problem("Unmatched restock receipt. Retry with the same IDs.", "PROTOCOL");
-    }
-    return data.receipts;
+// Receiving is the only automatic write queue. Drafts and quarantined
+// records are always excluded from delivery.
+async function deliver(item, key, controller) {
+  if (!validBatch(item.items)) throw problem("Check the stored restock before syncing.", "STORAGE");
+  const data = await request({ action: "batch_restock", items: JSON.stringify(item.items) }, key, controller);
+  if (!validReceipt(data, item.items)) {
+    throw problem("Unmatched restock receipt. Retry with the same IDs.", "PROTOCOL");
   }
-  const { eventId, sku, capturedAt } = item;
-  const data = await request({ action: "add", sku, eventId, capturedAt }, key, controller);
-  if (data.added !== true || data.eventId !== eventId || data.capturedAt !== capturedAt) {
-    throw problem("Unmatched receipt. Check deployment.", "PROTOCOL");
-  }
+  return data.receipts;
 }
 
-// Keep the original database and index unchanged for older clients. Only the
-// receiving database has a drafts store. The sync loop NEVER sends drafts.
-function queueStore(mode, run, scope = SCOPE) {
+function queueStore(mode, run) {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open(scope, 1);
+    const open = indexedDB.open(RECEIVING, 1);
     open.onupgradeneeded = () => {
       const store = open.result.createObjectStore("pending", { keyPath: "seq", autoIncrement: true });
       store.createIndex("eventId", "eventId", { unique: true });
-      if (scope === RECEIVING) open.result.createObjectStore("drafts", { keyPath: "id" });
+      open.result.createObjectStore("drafts", { keyPath: "id" });
     };
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;
       db.onversionchange = () => db.close();
-      const stores = scope === RECEIVING ? ["pending", "drafts"] : ["pending"];
+      const stores = ["pending", "drafts"];
       let tx;
       try {
         tx = db.transaction(stores, mode);
-        const result = run(tx.objectStore("pending"), scope === RECEIVING ? tx.objectStore("drafts") : null);
+        const result = run(tx.objectStore("pending"), tx.objectStore("drafts"));
         tx.oncomplete = () => { db.close(); resolve(result()); };
         tx.onabort = () => { db.close(); reject(tx.error || new Error("Queue aborted.")); };
       } catch (error) {
@@ -1144,11 +1173,28 @@ function queueStore(mode, run, scope = SCOPE) {
   });
 }
 
-function snapshot(scope) {
+function snapshot() {
   return queueStore("readonly", (store, drafts) => {
-    const count = store.count(), first = store.openCursor(), saved = drafts?.getAll();
-    return () => ({ count: count.result, item: first.result?.value, drafts: saved?.result || [] });
-  }, scope);
+    const pending = store.getAll(), saved = drafts.getAll();
+    return () => {
+      const active = pending.result.filter(x => !x.quarantine);
+      return { count: active.length, item: active[0], drafts: saved.result,
+        quarantine: pending.result.filter(x => x.quarantine) };
+    };
+  });
+}
+
+function reviewQueueItem(item, warning) {
+  return queueStore("readwrite", store => {
+    const read = store.get(item.seq);
+    read.onsuccess = () => {
+      const live = read.result;
+      if (!live || live.eventId !== item.eventId) return;
+      if (warning && !live.quarantine) store.put({ ...live, quarantine: warning });
+      if (!warning && live.quarantine) store.delete(item.seq);
+    };
+    return () => undefined;
+  });
 }
 
 // A revision check prevents a second tab from confirming an edited or deleted draft.
@@ -1156,8 +1202,9 @@ function snapshot(scope) {
 async function storeSlip(draft, lines, items) {
   if (items && !validBatch(items)) throw problem("Check all quantities and destinations.", "BATCH");
   const id = draft?.id || makeId();
-  const saved = lines && { id, revision: makeId(), lines: lines.map(({ sku, amount, eventId, capturedAt, unsure }) =>
-    ({ sku, amount, eventId, capturedAt, unsure })) };
+  const saved = lines && { id, revision: makeId(), lines: lines.map(
+    ({ sku, amount, eventId, capturedAt, unsure, target, targetSnapshot, logOnly }) =>
+      ({ sku, amount, eventId, capturedAt, unsure, target, targetSnapshot, logOnly: !!logOnly })) };
   const written = await queueStore("readwrite", (store, drafts) => {
     let changed = false;
     function write() {
@@ -1172,12 +1219,12 @@ async function storeSlip(draft, lines, items) {
       read.onsuccess = () => { if (read.result?.revision === draft.revision) write(); };
     }
     return () => changed;
-  }, RECEIVING);
+  });
   if (!written) throw problem("This draft changed in another tab. Reopen the queue.", "STALE");
   return id;
 }
 
-function finishItem(item, scope, rejected) {
+function finishItem(item, rejected) {
   return queueStore("readwrite", (store, drafts) => {
     const read = store.get(item.seq);
     read.onsuccess = () => {
@@ -1185,18 +1232,18 @@ function finishItem(item, scope, rejected) {
       if (rejected) {
         // Only a verified business rejection may return a slip for editing.
         drafts.add({ id: item.eventId, revision: makeId(), warning: rejected,
-          lines: item.items.map(({ sku, delta, eventId, capturedAt }) =>
-            ({ sku, amount: String(delta), eventId, capturedAt })) });
+          lines: item.items.map(x => ({ sku: x.sku, amount: String(x.delta),
+            eventId: x.eventId, capturedAt: x.capturedAt, logOnly: !!x.logOnly,
+            ...(!x.logOnly && { target: destinationKey(x), targetSnapshot: pickTarget(x) }) })) });
       }
       store.delete(item.seq);
     };
     return () => undefined;
-  }, scope);
+  });
 }
 
-function useSync(key, beep, confirmed, cache, scope = SCOPE) {
-  const receiving = scope === RECEIVING;
-  const [status, set] = useState({ count: null, drafts: [], phase: "idle" });
+function useReceiving(key, beep, confirmed, cache) {
+  const [status, set] = useState({ count: null, drafts: [], quarantine: [], phase: "idle" });
   const wake = useRef(() => {});
   const retry = useCallback(() => wake.current(true), []);
   const notify = useCallback(() => wake.current(false), []);
@@ -1207,8 +1254,8 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
     const patch = update => { if (!stopped) set(prev => ({ ...prev, ...update })); };
     const inspect = async () => {
       const version = ++readVersion;
-      const info = await snapshot(scope);
-      if (version === readVersion) patch({ count: info.count, head: info.item, drafts: info.drafts });
+      const info = await snapshot();
+      if (version === readVersion) patch({ count: info.count, head: info.item, drafts: info.drafts, quarantine: info.quarantine });
       return info.item;
     };
     function kick(force = false) {
@@ -1233,7 +1280,7 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
             patch({ phase: "idle", error: "" });
             return;
           }
-          if (!key) { patch({ phase: "key", error: "Enter the scanner key to sync." }); return; }
+          if (!key) { patch({ phase: "key", error: "Enter the access key to sync." }); return; }
           if (navigator.onLine === false) {
             patch({ phase: "offline", error: "Saved on device. Waiting for internet." });
             timer = setTimeout(() => kick(true), 30000);
@@ -1242,18 +1289,28 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
           patch({ phase: "syncing", error: "" });
           controller = new AbortController();
           try {
-            const receipts = await deliver(item, key, controller, receiving);
+            const receipts = await deliver(item, key, controller);
             if (!stopped && receipts) {
               try { cache.received(receipts); } catch { /* A cache failure cannot undo a receipt. */ }
             }
           } catch (error) {
             if (stopped) return;
             cache.rejected(error);
-            if (!receiving || !error.rejectedByServer || error.retryable ||
+            const permanent = error.code === "STORAGE" || (error.rejectedByServer &&
+              !error.retryable && ["CONFLICT", "EVENT", "SKU", "BATCH", "RESTOCK"].includes(error.code));
+            if (permanent) {
+              await reviewQueueItem(item, error.message);
+              if (stopped) return;
+              confirmed(item.eventId, error.message);
+              channel?.postMessage({ confirmedId: item.eventId, warning: error.message });
+              beep("error");
+              continue;
+            }
+            if (!error.rejectedByServer || error.retryable ||
                 !["CHANGED", "STOCK"].includes(error.code) ||
                 !item.items.some(x => x.eventId === error.eventId && x.sku === error.sku)) throw error;
             const warning = error.sku + " · " + error.message;
-            await finishItem(item, scope, warning);
+            await finishItem(item, warning);
             if (stopped) return;
             confirmed(item.eventId, warning);
             channel?.postMessage({ confirmedId: item.eventId, warning });
@@ -1261,7 +1318,7 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
             continue;
           }
           if (stopped) return;
-          await finishItem(item, scope);
+          await finishItem(item);
           if (stopped) return;
           failures = 0;
           patch({ last: item, error: "" });
@@ -1290,7 +1347,7 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
     }
     // A second tab may deliver the same item. The server lock + ID makes replays harmless.
     try {
-      channel = new BroadcastChannel(scope);
+      channel = new BroadcastChannel(RECEIVING);
       channel.onmessage = ({ data }) => {
         if (data?.confirmedId) confirmed(data.confirmedId, data.warning);
         kick();
@@ -1312,14 +1369,14 @@ function useSync(key, beep, confirmed, cache, scope = SCOPE) {
       window.removeEventListener("pageshow", resume);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [key, beep, confirmed, cache, scope, receiving]);
+  }, [key, beep, confirmed, cache]);
   return { ...status, retry, notify };
 }
 
 function useFeedback() {
   const context = useRef(null);
   const [muted, setMuted] = useState(() => {
-    try { return localStorage.getItem("sku:muted") === "true"; } catch { return false; }
+    try { return localStorage.getItem("shop-inventory:muted") === "true"; } catch { return false; }
   });
   const silent = useRef(muted);
   const unlock = useCallback(() => {
@@ -1393,8 +1450,9 @@ function deadline(job, ms) {
   })]).finally(() => clearTimeout(timer));
 }
 
-function useReader() {
+function useReader(isActive) {
   const slot = useRef(null);
+  const recognition = useRef(0);
   const [state, setState] = useState("starting");
   const reset = useCallback(() => {
     const old = slot.current;
@@ -1431,17 +1489,23 @@ function useReader() {
   }, [reset]);
 
   useEffect(() => {
-    // Defer a tick so the StrictMode development cleanup cancels its first setup.
+    // Leave Tesseract cold on the home screen. Reuse the worker after the first scan.
+    if (!isActive) return;
     const timer = setTimeout(() => start().catch(() => {}), 0);
-    return () => { clearTimeout(timer); reset(); };
-  }, [reset, start]);
+    return () => clearTimeout(timer);
+  }, [isActive, start]);
+  useEffect(() => reset, [reset]);
+
+  const invalidateRead = useCallback(() => { recognition.current++; }, []);
+  useLayoutEffect(() => invalidateRead, [isActive, invalidateRead]);
 
   async function read(canvas, restock = false) {
+    const jobId = ++recognition.current;
     const ready = start();
     const entry = slot.current;
     try {
       const worker = await ready;
-      if (slot.current !== entry) throw new Error("Reader changed");
+      if (jobId !== recognition.current || slot.current !== entry) throw new Error("Reader changed");
       // Per-job overrides are restored by Tesseract after recognition. Request
       // geometry only for slips. Empty whitelist keeps dots, slashes and letters.
       const job = restock ? worker.recognize(canvas, {
@@ -1450,16 +1514,17 @@ function useReader() {
         tessedit_pageseg_mode: PSM.SINGLE_LINE, tessedit_char_whitelist: "0123456789#",
       });
       const { data } = await deadline(job, restock ? 30000 : 15000);
+      if (jobId !== recognition.current) throw new Error("Scan cancelled");
       return data;
     } catch {
-      if (slot.current === entry) { reset(); setState("error"); }
+      if (jobId === recognition.current && slot.current === entry) { reset(); setState("error"); }
       throw problem("Reader unavailable. Retry OCR or use manual entry.", "OCR");
     }
   }
   return { state, read, retry: () => start().catch(() => {}) };
 }
 
-function useCamera(videoRef) {
+function useCamera(videoRef, isActive) {
   const [cycle, setCycle] = useState(0);
   const [state, setState] = useState("starting");
   const [light, setLight] = useState(null);
@@ -1467,8 +1532,11 @@ function useCamera(videoRef) {
   const track = useRef(null);
   const restart = () => setCycle(n => n + 1);
 
-  useEffect(() => {
+  // Release the hardware in the same commit that removes the viewfinder.
+  // A late permission grant from an earlier activation is stopped in start().
+  useLayoutEffect(() => {
     const video = videoRef.current;
+    if (!isActive || !video) return;
     let active = true, generation = 0, stream, slow;
     function stop() {
       generation++;
@@ -1494,7 +1562,7 @@ function useCamera(videoRef) {
           audio: false,
           video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
         });
-        if (!active || id !== generation) { next.getTracks().forEach(t => t.stop()); return; }
+        if (!active || id !== generation || document.hidden) { next.getTracks().forEach(t => t.stop()); return; }
         stream = next;
         const current = next.getVideoTracks()[0];
         track.current = current;
@@ -1546,7 +1614,7 @@ function useCamera(videoRef) {
       video.removeEventListener("playing", playing);
       stop();
     };
-  }, [cycle, videoRef]);
+  }, [cycle, videoRef, isActive]);
 
   async function toggle() {
     const current = track.current;
@@ -1571,11 +1639,17 @@ function useCamera(videoRef) {
       if (track.current === current) setChanging(false);
     }
   }
-  return { state, restart, toggle, changing, light };
+  return { state: isActive ? state : "inactive", restart, toggle, changing, light: isActive ? light : null };
 }
 
 function Icon({ name, size = 22 }) {
   const paths = {
+    catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    cart: "M2 3h3l3 13h11l3-10H6M10 20a1 1 0 1 1-2 0 1 1 0 0 1 2 0Zm10 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z",
+    folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+    bin: "M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4m-9 4v10M7.5 5l9 4",
+    minus: "M5 12h14",
+    left: "M20 12H4m7-7-7 7 7 7",
     scan: "M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4M3 12h18",
     search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6",
     plus: "M12 4v16M4 12h16",
@@ -1594,7 +1668,7 @@ function Icon({ name, size = 22 }) {
 }
 
 // Native modal focus containment, Escape handling and return-to-trigger focus.
-function Panel({ title, close, children, onKeyDown, locked = false, headerAction, focusRef }) {
+function Panel({ title, close, children, onKeyDown, locked = false, headerAction, focusRef, className = "" }) {
   const ref = useRef(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -1606,12 +1680,13 @@ function Panel({ title, close, children, onKeyDown, locked = false, headerAction
     return () => dialog.close();
   }, [focusRef]);
   return (
-    <dialog ref={ref} className="sku-panel" aria-labelledby="sku-panel-title" onKeyDown={onKeyDown}
+    <dialog ref={ref} className={className ? "inv-panel " + className : "inv-panel"}
+      aria-labelledby="inv-panel-title" onKeyDown={onKeyDown}
       onCancel={e => { e.preventDefault(); if (!locked) close(); }}>
-      <div className="sku-panel-head">
-        <h2 id="sku-panel-title">{title}</h2>
+      <div className="inv-panel-head">
+        <h2 id="inv-panel-title">{title}</h2>
         {headerAction}
-        <button type="button" className="sku-icon" disabled={locked} onClick={close} aria-label="Close"><Icon name="close" /></button>
+        <button type="button" className="inv-icon" disabled={locked} onClick={close} aria-label="Close"><Icon name="close" /></button>
       </div>
       {children}
     </dialog>
@@ -1619,11 +1694,11 @@ function Panel({ title, close, children, onKeyDown, locked = false, headerAction
 }
 
 function Actions({ busy, disabled, run }) {
-  return <div className="sku-actions">
-    <button type="button" className="sku-primary" disabled={disabled} onClick={() => run("find")}>
+  return <div className="inv-actions">
+    <button type="button" className="inv-primary" disabled={disabled} onClick={() => run("find")}>
       <Icon name="search" />{busy === "find" ? "Finding…" : "Find SKU"}
     </button>
-    <button type="button" className="sku-primary sku-add sku-restock" disabled={disabled} onClick={() => run("restock")}>
+    <button type="button" className="inv-primary inv-restock" disabled={disabled} onClick={() => run("restock")}>
       <Icon name="plus" />{busy === "restock" ? "Reading…" : "Restock"}
     </button>
   </div>;
@@ -1638,16 +1713,16 @@ function Keypad({ initial = "", note, busy, close, run, error, onAdd, startBatch
       if (/^[0-9]$/.test(e.key)) { e.preventDefault(); digit(e.key); }
       if (e.key === "Backspace") { e.preventDefault(); back(); }
     }}>
-    <div className="sku-pad">
-      <p className="sku-hint" role="status">{error || note || "Enter all five digits, including leading zeros."}</p>
+    <div className="inv-pad">
+      <p className="inv-hint" role="status">{error || note || "Enter all five digits, including leading zeros."}</p>
       <output aria-label="SKU" aria-live="polite">{value.padEnd(5, "–")}</output>
-      <div className="sku-keys">
+      <div className="inv-keys">
         {"123456789".split("").map(d => <button type="button" key={d} disabled={!!busy} onClick={() => digit(d)}>{d}</button>)}
-        <button type="button" className="sku-clear" disabled={!!busy} onClick={() => setValue("")}>Clear</button>
+        <button type="button" className="inv-clear" disabled={!!busy} onClick={() => setValue("")}>Clear</button>
         <button type="button" disabled={!!busy} onClick={() => digit("0")}>0</button>
         <button type="button" disabled={!!busy} aria-label="Delete digit" onClick={back}><Icon name="back" /></button>
       </div>
-      {onAdd ? <button type="button" className="sku-primary" disabled={!DIGITS.test(value)}
+      {onAdd ? <button type="button" className="inv-primary" disabled={!DIGITS.test(value)}
         onClick={() => onAdd(value)}>Add to review</button> :
         <Actions busy={busy} disabled={!!busy || !DIGITS.test(value)} run={action => run(action, value)} />}
       {startBatch && <button type="button" disabled={!!busy || (!!value && !DIGITS.test(value))}
@@ -1656,9 +1731,9 @@ function Keypad({ initial = "", note, busy, close, run, error, onAdd, startBatch
   </Panel>;
 }
 
-const STOCK_TICKET = SCOPE + ":adjust:v1";
-const PRESETS = { Repair: [-1], "Order Shipped": [-1, -2, -3], Restock: [1, 5, 10] };
+const PRESETS = { Repair: [-1], Shipped: [-1, -2, -3], Restock: [1, 5, 10] };
 const REASONS = Object.keys(PRESETS);
+const SELECT_REASON = "Select a reason";
 const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const isNonnegativeInt = n => Number.isSafeInteger(n) && n >= 0;
 const signed = n => (n > 0 ? "+" : "−") + Math.abs(n);
@@ -1668,34 +1743,80 @@ function validDelta(delta, reason) {
     REASONS.includes(reason) && (reason === "Restock" ? delta > 0 : delta < 0);
 }
 
+function ReasonOptions({ value, onChange, disabled, className }) {
+  return <div className={className} role="group" aria-label="Reason">
+    {REASONS.map(reason => <button key={reason} type="button" aria-pressed={value === reason}
+      disabled={disabled} onClick={() => onChange(reason)}>{reason}</button>)}
+  </div>;
+}
+
 function validTicket(t) {
   return t?.action === "adjust" && typeof t.sku === "string" && DIGITS.test(t.sku) &&
-    validDelta(t.delta, t.reason) && typeof t.sheetName === "string" && !!t.sheetName.trim() &&
-    isNonnegativeInt(t.sheetId) && Number.isSafeInteger(t.row) && t.row > 1 &&
-    typeof t.binSnapshot === "string" && typeof t.eventId === "string" && UUID4.test(t.eventId) &&
+    validDelta(t.delta, t.reason) && validDestination(t) && typeof t.eventId === "string" && UUID4.test(t.eventId) &&
     typeof t.capturedAt === "string" && Number.isFinite(Date.parse(t.capturedAt)) &&
     new Date(t.capturedAt).toISOString() === t.capturedAt;
 }
 
-function readTicket() {
-  try {
-    const t = JSON.parse(sessionStorage.getItem(STOCK_TICKET));
-    if (!validTicket(t)) return null;
-    const { action, sku, sheetName, sheetId, row, binSnapshot, delta, reason, eventId, capturedAt } = t;
-    return { action, sku, sheetName, sheetId, row, binSnapshot, delta, reason, eventId, capturedAt };
-  } catch { return null; }
-}
-
-// Adjustments require an explicit online tap. The ticket is only for a manual,
-// same-ID retry after an ambiguous HTTP outcome. It never enters the Add queue.
+// One durable, endpoint-scoped ticket, claimed before any online adjustment.
+// Never replace an unknown or corrupted record just because it cannot be read.
+const damagedTicket = "Saved stock ticket is unreadable. Verify ScanLog and browser storage before adjusting.";
 function useStock(accessKey, beep, cache) {
-  const [pending, setPending] = useState(readTicket);
+  const db = useMemo(() => cacheDatabase(SINGLE_DB), []);
+  const [pending, setPending] = useState(null);
+  const [warning, setWarning] = useState("");
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const gate = useRef(null);
+  const gate = useRef(null), channel = useRef(null), revision = useRef(0);
   const lastTap = useRef(-Infinity);
-  useEffect(() => () => { gate.current?.abort(); gate.current = null; }, []);
+
+  const nextRevision = useCallback(() => ++revision.current, []);
+  const reload = useCallback(async () => {
+    const version = nextRevision();
+    if (!accessKey) {
+      setPending(null);
+      setWarning("");
+      setLoading(false);
+      return;
+    }
+    try {
+      const ticket = await db.run(["single"], "readonly", ({ single }) => idb(single.get("pending")));
+      if (version !== revision.current) return;
+      if (ticket !== undefined && !validTicket(ticket)) throw problem(damagedTicket, "STORAGE");
+      setWarning("");
+      setPending(ticket || null);
+    } catch {
+      if (version === revision.current) { setWarning(damagedTicket); setPending(null); }
+    } finally { if (version === revision.current) setLoading(false); }
+  }, [db, accessKey, nextRevision]);
+
+  useEffect(() => {
+    let bus;
+    try {
+      bus = new BroadcastChannel(SINGLE_DB);
+      bus.onmessage = reload;
+      channel.current = bus;
+    } catch { /* The transaction checks ownership even without BroadcastChannel. */ }
+    void reload();
+    window.addEventListener("pageshow", reload);
+    document.addEventListener("visibilitychange", reload);
+    return () => {
+      nextRevision();
+      gate.current?.abort();
+      gate.current = null;
+      bus?.close();
+      channel.current = null;
+      window.removeEventListener("pageshow", reload);
+      document.removeEventListener("visibilitychange", reload);
+      db.close();
+    };
+  }, [db, reload, nextRevision]);
+
+  function notify() {
+    try { channel.current?.postMessage("changed"); } catch { /* Optional. */ }
+  }
 
   async function send(event) {
+    if (warning || loading) throw problem(warning || "Checking previous stock changes.", "STORAGE");
     if (gate.current) return null;
     if (!pending && performance.now() - lastTap.current < 320) return null;
     if (!validTicket(event)) {
@@ -1707,44 +1828,65 @@ function useStock(accessKey, beep, cache) {
     }
     if (!accessKey || !isEndpoint || !navigator.onLine) {
       beep("error");
-      throw problem(!accessKey ? "Connect with your scanner key." :
+      throw problem(!accessKey ? "Connect with your access key." :
         !isEndpoint ? "Check the /exec URL." : "Stock changes need internet.", "OFFLINE");
     }
     const controller = new AbortController();
     lastTap.current = performance.now();
     gate.current = controller;
     setSaving(true);
-    function clear() {
-      try { sessionStorage.removeItem(STOCK_TICKET); } catch { /* A replay is safe. */ }
-      setPending(null);
+    async function clear() {
+      await db.run(["single"], "readwrite", async ({ single }) => {
+        const stored = await idb(single.get("pending"));
+        if (JSON.stringify(stored) === JSON.stringify(event)) await idb(single.delete("pending"));
+      });
+      notify();
+      await reload();
     }
     try {
-      try { sessionStorage.setItem(STOCK_TICKET, JSON.stringify(event)); }
-      catch { throw problem("Session storage unavailable. No change sent.", "STORAGE"); }
+      try {
+        revision.current++;
+        await db.run(["single"], "readwrite", async ({ single }) => {
+          const stored = await idb(single.get("pending"));
+          if (pending) {
+            if (JSON.stringify(stored) !== JSON.stringify(event)) throw problem("Ticket changed. Recheck stock.", "PENDING");
+          } else {
+            if (stored !== undefined) throw problem("Another adjustment is pending.", "PENDING");
+            await idb(single.add(event, "pending"));
+          }
+        });
+      } catch (error) {
+        await reload();
+        throw error.code === "PENDING" ? error : problem("Cannot save recovery ticket. No change sent.", "STORAGE");
+      }
+      if (gate.current !== controller) return null;
+      notify();
       setPending(event);
       const data = await request(event, accessKey, controller);
       if (gate.current !== controller) return null;
       if (data.adjusted !== true || data.eventId !== event.eventId || data.capturedAt !== event.capturedAt ||
-          data.row !== event.row || data.sheetName !== event.sheetName ||
+          !sameTarget(data, event) ||
           data.delta !== event.delta || data.reason !== event.reason ||
           !validDelta(data.delta, data.reason) || !isNonnegativeInt(data.before) || !isNonnegativeInt(data.after) ||
           data.before + event.delta !== data.after || typeof data.replayed !== "boolean" ||
           (data.replayed === true ? data.quantity !== null && !isNonnegativeInt(data.quantity) : data.quantity !== data.after)) {
         throw problem("Unmatched stock receipt.", "PROTOCOL", true);
       }
-      clear();
-      try { cache.confirmed([{ ...event, quantity: data.quantity }]); }
+      try { await clear(); } catch { await reload(); }
+      try { cache.confirmed([data]); }
       catch { /* The verified receipt is independent of browser storage. */ }
       beep("saved");
       return data;
     } catch (error) {
       if (gate.current !== controller) return null;
-      if (error.code === "NEGATIVE") cache.confirmed([{ ...event, quantity: error.quantity }]);
+      if (error.code === "NEGATIVE") cache.confirmed([{ ...event, stockSeq: error.stockSeq, quantity: error.quantity }]);
       else cache.rejected(error);
       // A transport failure is ambiguous. Never manufacture a replacement event ID.
       // An explicit business rejection (after the ID check) cannot have committed.
       if (error.rejectedByServer && !error.retryable &&
-          (!pending || ["CHANGED", "STOCK", "NEGATIVE", "CONFLICT"].includes(error.code))) clear();
+          (!pending || ["CHANGED", "STOCK", "NEGATIVE", "CONFLICT"].includes(error.code))) {
+        try { await clear(); } catch { await reload(); }
+      }
       beep("error");
       throw error;
     } finally {
@@ -1754,7 +1896,7 @@ function useStock(accessKey, beep, cache) {
       }
     }
   }
-  return { send, saving, pending };
+  return { send, saving, pending: accessKey ? pending : null, loading, warning: accessKey ? warning : "", reload };
 }
 
 function Recovery({ stock, close, done, online }) {
@@ -1767,19 +1909,20 @@ function Recovery({ stock, close, done, online }) {
     } catch (err) { setError(err.message); }
   }
   return <Panel title="Check stock change" close={close} locked={stock.saving}>
-    <div className="sku-stack">
+    <div className="inv-stack">
       {event && <>
-        <strong>{event.sku} · {signed(event.delta)} · {event.reason}</strong>
-        <span>{event.sheetName} · Row {event.row}</span>
+        <strong>{event.sku} · {signed(event.delta)}</strong>
+        <span>{event.sheetName}{binLabel(event) && " · " + binLabel(event)}</span>
+        <div className="inv-reason-head"><strong>Reason</strong> <span>{event.reason}</span></div>
         <small>Event {event.eventId}</small>
         <p>Confirmation is missing. Retrying uses the same ID and applies this change if it was never saved.</p>
-        {!online && <p className="sku-warn">Connect to check this change.</p>}
-        <button type="button" className="sku-primary" onClick={retry} disabled={stock.saving || !online}>
+        {!online && <p className="inv-warn">Connect to check this change.</p>}
+        <button type="button" className="inv-primary" onClick={retry} disabled={stock.saving || !online}>
           {stock.saving ? "Checking…" : "Retry same change"}
         </button>
       </>}
-      {error && <p className="sku-bad" role="alert">{error}</p>}
-      <button type="button" onClick={close} disabled={stock.saving}>Back to scanner</button>
+      {error && <p className="inv-bad" role="alert">{error}</p>}
+      <button type="button" onClick={close} disabled={stock.saving}>Back</button>
     </div>
   </Panel>;
 }
@@ -1805,30 +1948,28 @@ function CatalogStatus({ compact = false, hasKey, online }) {
     hydrating ? "Loading…" : !hasKey ? "Connect to sync" : "Not synced";
   const label = count.toLocaleString("en-US") + (count === 1 ? " item" : " items");
   const warning = !!error || (!syncing && time > 0 && Date.now() - time >= CATALOG_TTL);
-  if (compact) return <small className={"sku-catalog-brief" + (warning ? " sku-warn" : "")}>
+  if (compact) return <small className={"inv-catalog-brief" + (warning ? " inv-warn" : "")}>
     {count ? label + " · " : "Catalog · "}{age}
   </small>;
-  return <section className="sku-stack sku-catalog" aria-label="Catalog and photos">
-    <div className={"sku-catalog-pill" + (warning ? " sku-warn" : "")} role="status">
+  return <section className="inv-stack inv-catalog" aria-label="Catalog and photos">
+    <div className={"inv-catalog-pill" + (warning ? " inv-warn" : "")} role="status">
       Catalog: {label} · {age}
     </div>
-    {error && <small className="sku-warn" role="alert">{error}</small>}
+    {error && <small className="inv-warn" role="alert">{error}</small>}
     {!online && <small>{time ? "Offline. Showing the last saved catalog." : "Connect to download inventory."}</small>}
-    <button type="button" className="sku-catalog-sync" disabled={!hasKey || !online || syncing || !isEndpoint}
+    <button type="button" className="inv-catalog-sync" disabled={!hasKey || !online || syncing || !isEndpoint}
       onClick={() => void service.refresh(true)}><Icon name="sync" size={18} />Sync Catalog</button>
-    <p className="sku-cache-stats" role="status">
-      Cached photos: {photoCount.toLocaleString("en-US")} / {count.toLocaleString("en-US")}{" "}
-      {photoCount === 1 ? "image" : "images"} ({(photoBytes / 1000000).toFixed(1)} MB)
+    <p className="inv-cache-stats" role="status">
+        Cached photos: {photoCount.toLocaleString("en-US")} / {(info.eligible || 0).toLocaleString("en-US")} eligible{" "}
+        ({(photoBytes / 1000000).toFixed(1)} MB)
     </p>
-    {photoError && <small className="sku-warn" role="alert">{photoError}</small>}
-    <button type="button" className="sku-clear-photos" disabled={clearing}
+    {photoError && <small className="inv-warn" role="alert">{photoError}</small>}
+    <button type="button" className="inv-clear-photos" disabled={clearing}
       onClick={() => void service.photos.clear()}>{clearing ? "Clearing…" : "Clear Photo Cache"}</button>
   </section>;
 }
 
-
-
-function PartPhoto({ match, thumbnail = false }) {
+function PartPhoto({ match, thumbnail = false, enlarged = false, onToggleEnlarge }) {
   let src = "";
   try {
     const url = new URL(photoUrl(match));
@@ -1836,144 +1977,914 @@ function PartPhoto({ match, thumbnail = false }) {
   } catch { /* Unsupported links use the fallback. */ }
   if (!thumbnail && !match.hasPhoto && !src) return null;
   return <PartImage key={destinationKey(match) + ":" + match.sku + ":" + src}
-    match={match} src={src} thumbnail={thumbnail} />;
+    match={match} src={src} thumbnail={thumbnail}
+    enlarged={enlarged} onToggleEnlarge={onToggleEnlarge} />;
 }
 
-function PartImage({ match, src, thumbnail }) {
+function PartImage({ match, src, thumbnail, enlarged, onToggleEnlarge }) {
   const { photos } = useContext(CatalogContext);
   const id = photoKey(match);
   const sku = match.sku ?? "";
   const sheetId = Number(match.sheetId), row = Number(match.row);
-  const [shown, display] = useState(id ? null : src);
-  const [large, expand] = useState(false);
-
+  const anchor = useRef(null), failure = useRef(null);
+  const [shown, display] = useState(src ? null : "");
   useEffect(() => {
-    if (!id) return;
-    let current = true, objectUrl;
+    const node = anchor.current;
+    if (!src || !node) return;
+    let visible = !thumbnail || !window.IntersectionObserver;
+    let disposed = false, started = false, missing = true, offlinePreview = false, attempt = 0;
+    let objectUrl = "", source = "", background = null, observer;
     const item = { sku, sheetId, row, imageUrl: src };
-    const show = blob => {
-      if (!current) return;
-      if (blob) {
-        objectUrl = URL.createObjectURL(blob);
-        display(objectUrl);
-      } else {
-        display(navigator.onLine === false ? "" : src);
+    const driveId = id && src.match(/[?&]id=([A-Za-z0-9_-]+)/)?.[1];
+    const fastSrc = driveId && !src.includes("&resourcekey=")
+      ? "https://lh3.googleusercontent.com/d/" + driveId + "=w600" : src;
+    function paint(url) {
+      source = url;
+      missing = !url;
+      display(url);
+    }
+    function showBlob(blob) {
+      offlinePreview = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = URL.createObjectURL(blob);
+      paint(objectUrl);
+    }
+    function fetchBlob() {
+      if (!background && id && navigator.onLine !== false) {
+        background = photos.ensure([item]).then(([blob]) => blob).catch(() => null);
       }
-    };
-
-    const idMatch = src.match(/[?&]id=([A-Za-z0-9_-]+)/);
-    const fastSrc = idMatch
-      ? ["https:/", "lh" + "3." + "googleusercontent.com", "d", `${idMatch[1]}=w600`].join("/")
-      : src;
-
-    photos.read(item).then(blob => {
-      if (!current) return;
-      if (blob) {
-        show(blob);
+      return background;
+    }
+    function tryBrowserImage() {
+      // The browser may still have the thumbnail in its HTTP cache after an
+      // IndexedDB miss. Only visible photos get this attempt while offline.
+      offlinePreview = navigator.onLine === false;
+      paint(fastSrc);
+      if (!offlinePreview) void fetchBlob();
+    }
+    async function start() {
+      if (disposed || !visible || started) return;
+      started = true;
+      const version = ++attempt;
+      const blob = id ? await photos.read(item).catch(() => null) : null;
+      if (disposed || version !== attempt) return;
+      if (blob) { showBlob(blob); return; }
+      tryBrowserImage();
+    }
+    failure.current = async failedUrl => {
+      if (disposed || failedUrl !== source) return;
+      const version = attempt;
+      if (failedUrl === objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = "";
+        const recovered = !!background;
+        await photos.forget(id);
+        if (disposed || version !== attempt) return;
+        if (recovered) { paint(""); return; }
+        tryBrowserImage();
         return;
       }
-      // Show direct CDN image immediately on first view, and cache Blob silently in background
-      display(navigator.onLine === false ? "" : fastSrc);
-      if (navigator.onLine !== false) {
-        void photos.ensure([item], { alreadyChecked: true });
-      }
-    }).catch(() => {
-      if (current) display(navigator.onLine === false ? "" : fastSrc);
-    });
-
-
+      if (failedUrl !== src && navigator.onLine !== false) { paint(src); return; }
+      missing = true;
+      const blob = await fetchBlob();
+      if (disposed || version !== attempt) return;
+      if (blob) showBlob(blob);
+      else paint("");
+    };
+    function reconnect() {
+      // Warm IndexedDB even if the browser served an offline preview.
+      if (!missing && !offlinePreview) return;
+      offlinePreview = false;
+      attempt++;
+      started = false;
+      background = null;
+      void start();
+    }
+    if (thumbnail && window.IntersectionObserver) {
+      // Observe the stable thumbnail frame, which survives loading/error swaps.
+      observer = new IntersectionObserver(entries => {
+        visible = entries[entries.length - 1].isIntersecting;
+        if (visible) void start();
+      }, { root: node.closest(".inv-scroll, .inv-panel"), rootMargin: "48px 0px" });
+      observer.observe(node);
+    } else void start();
+    window.addEventListener("online", reconnect);
     return () => {
-      current = false;
+      disposed = true;
+      observer?.disconnect();
+      window.removeEventListener("online", reconnect);
+      failure.current = null;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [id, photos, row, sheetId, sku, src]);
+  }, [id, photos, row, sheetId, sku, src, thumbnail]);
 
-  if (!shown) {
-    const pending = shown === null;
-    return thumbnail ? (
-      <span className={"sku-placeholder" + (pending ? " is-loading" : "")} aria-hidden="true">
-        <Icon name="image" size={36} />
-      </span>
-    ) : (
-      <span className="sku-no-photo">{pending ? "Loading photo…" : "Photo unavailable"}</span>
-    );
-  }
-
-  function failed() {
-    if (shown.startsWith("blob:")) {
-      void photos.forget(id);
-      display(navigator.onLine === false ? "" : src);
-    } else if (shown !== src && src) {
-      display(src);
-    } else {
-      display("");
-    }
-  }
-
-
-  const photo = (
-    <img
-      className="sku-photo"
-      src={shown}
-      alt={thumbnail ? "" : "Part " + (sku || "")}
-      loading="eager"
-      referrerPolicy="no-referrer"
-      decoding="async"
-      onError={failed}
-    />
-  );
-
-  if (thumbnail) return photo;
+  const photo = shown && <img key={shown} className="inv-photo" src={shown}
+    alt={thumbnail ? "" : "Part " + sku + (match.headers ? " · " + partTitle(match) : "")}
+    loading="eager" referrerPolicy="no-referrer" decoding="async"
+    onError={() => void failure.current?.(shown)} />;
+  if (thumbnail) return <span className="inv-image-frame" ref={anchor}>
+    {photo || <span className={"inv-placeholder" + (shown === null ? " is-loading" : "")} aria-hidden="true">
+      <Icon name="image" size={36} />
+    </span>}
+  </span>;
+  if (!photo) return <span ref={anchor} className="inv-no-photo">
+    {shown === null ? "Loading photo…" : navigator.onLine === false ? "Photo not cached" : "Photo unavailable"}
+  </span>;
   return (
     <button
       type="button"
-      className="sku-zoom"
-      aria-expanded={large}
-      aria-label={large ? "Shrink photo" : "Enlarge photo"}
-      onClick={() => expand(!large)}
+      className="inv-zoom"
+      aria-expanded={enlarged}
+      aria-label={enlarged ? "Shrink photo" : "Enlarge photo"}
+      onClick={onToggleEnlarge}
     >
       {photo}
-      <span><Icon name={large ? "close" : "search"} size={15} /></span>
+      <span><Icon name={enlarged ? "close" : "search"} size={15} /></span>
     </button>
   );
 }
 
+function titleColumn(item) {
+  return Number.isInteger(item.titleIndex) ? item.titleIndex : -1;
+}
 
+// Keep cart snapshots small and use the current catalog for display.
 
+function partTitle(item) {
+  return item.values[titleColumn(item)]?.trim() || item.sku || "Untitled part";
+}
 
+function binLabel(item) {
+  try { return parseBins(item); } catch { return ""; }
+}
 
-function titleColumn({ headers, values }) {
-  const names = headers.map(h => h.trim().replace(/\s+/g, " ").toLowerCase());
-  for (const name of ["product name", "part name", "product title", "title", "name", "product", "part", "description"]) {
-    const i = names.findIndex((label, j) => label === name && values[j].trim());
-    if (i >= 0) return i;
+function routeOrder(a, b) {
+  const left = binLabel(a), right = binLabel(b);
+  return Number(!left) - Number(!right) ||
+    left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function pickTarget({ sku, sheetId, sheetName, row, binSnapshot }) {
+  return { sku, sheetId, sheetName, row, binSnapshot };
+}
+
+// A cart can be assembled before choosing a reason, including empty bins.
+// Deduction limits apply only to outbound movements. Never trim saved counts
+// automatically when switching reasons or receiving a fresh catalog.
+function pickLimit(item, reason) {
+  if (!item || !validDestination(item) || typeof item.sku !== "string" || !DIGITS.test(item.sku) ||
+      item.stockIssue || !isNonnegativeInt(item.quantity)) return 0;
+  if (!reason) return MAX_DELTA;
+  return Math.min(MAX_DELTA, reason === "Restock" ? Number.MAX_SAFE_INTEGER - item.quantity : item.quantity);
+}
+
+function cartSelection(lines) {
+  lines = lines.filter(line => line.code !== "CONFLICT");
+  const pickedLines = lines.filter(line => line.picked);
+  const targetLines = pickedLines.length > 0 ? pickedLines : lines;
+  const targetUnits = targetLines.reduce((sum, line) => sum + line.count, 0);
+  return { pickedCount: pickedLines.length, targetLines, targetUnits };
+}
+
+function cartEvent(line, reason) {
+  const delta = reason === "Restock" ? line.count : -line.count;
+  return { ...pickTarget(line), eventId: makeId(), capturedAt: new Date().toISOString(), delta, reason };
+}
+
+function validPick(x) {
+  return !!x && (x.logOnly === undefined || x.logOnly === false) && validTicket({ ...x, action: "adjust" });
+}
+
+function validCart(record) {
+  if (!record || !Array.isArray(record.lines) || record.lines.length > MAX_LINES ||
+      typeof record.revision !== "string") return false;
+  const targets = new Map();
+  for (const line of record.lines) {
+    if (!line || !validDestination(line) || typeof line.sku !== "string" || !DIGITS.test(line.sku) ||
+        !Number.isSafeInteger(line.count) || line.count < 1 || line.count > MAX_DELTA ||
+        typeof line.picked !== "boolean" || typeof line.title !== "string" ||
+        typeof line.error !== "string" || typeof line.code !== "string" ||
+        targets.has(destinationKey(line))) return false;
+    targets.set(destinationKey(line), line);
   }
-  return -1;
+  const items = record.pending;
+  if (items === null) return true;
+  if (!Array.isArray(items) || !items.length || items.length > targets.size) return false;
+  const picked = cartSelection(record.lines).targetLines;
+  if (items.length !== picked.length) return false;
+  const eligible = new Set(picked.map(destinationKey));
+  const ids = new Set();
+  return items.every(x => {
+    if (!validPick(x) || ids.has(x.eventId) || x.reason !== items[0].reason) return false;
+    const line = targets.get(destinationKey(x));
+    if (!sameTarget(line, x) || !eligible.has(destinationKey(x)) || line.count !== Math.abs(x.delta)) return false;
+    targets.delete(destinationKey(x));
+    ids.add(x.eventId);
+    return true;
+  });
+}
+
+// Require the complete, ordered v4 response before changing the cart or cache.
+// A replay's historical after value can differ from the live quantity.
+function validPickResponse(data, items, checkOnly) {
+  if (!Array.isArray(data.receipts) || data.receipts.length !== items.length) return false;
+  let applied = 0, replayed = 0;
+  for (let i = 0; i < items.length; i++) {
+    const x = items[i], r = data.receipts[i];
+    if (!r || !matchingSequence(data, r)) return false;
+    if (!sameTarget(r, x) || r.eventId !== x.eventId || r.capturedAt !== x.capturedAt ||
+        r.reason !== x.reason || r.delta !== x.delta || typeof r.replayed !== "boolean" ||
+        !(r.quantity === null || isNonnegativeInt(r.quantity))) return false;
+    if (r.ok === true) {
+      if (r.code || r.error || !isNonnegativeInt(r.before) || !isNonnegativeInt(r.after) ||
+          r.before + x.delta !== r.after) return false;
+      if (r.replayed) replayed++;
+      else {
+        // A cart merges repeated adds, so there is one event per stock cell.
+        if (checkOnly || r.quantity !== r.after) return false;
+        applied++;
+      }
+    } else {
+      if (r.ok !== false || r.replayed || r.before !== null || r.after !== null ||
+          typeof r.error !== "string" || !r.error.trim() ||
+          !["CHANGED", "STOCK", "NEGATIVE", "UNCONFIRMED", "CANCELLED", "CONFLICT"].includes(r.code)) return false;
+      if (r.code === "UNCONFIRMED" && !checkOnly) return false;
+      if (r.code === "NEGATIVE" && (x.delta >= 0 || !isNonnegativeInt(r.quantity) || r.quantity >= -x.delta)) return false;
+      if (["CHANGED", "STOCK"].includes(r.code) && r.quantity !== null) return false;
+    }
+  }
+  return data.applied === applied && data.replayed === replayed;
+}
+
+// Receipts have already been matched to the saved events in request order.
+// Keep unsubmitted rows byte-for-byte intact, including their checkboxes.
+function reconcileCart(ticket, receipts) {
+  const results = new Map(receipts.map((receipt, i) =>
+    [destinationKey(receipt), { receipt, event: ticket.pending[i] }]));
+  let confirmedUnits = 0, failed = 0;
+  const remaining = ticket.lines.flatMap(line => {
+    const result = results.get(destinationKey(line));
+    if (!result) return [line];
+    const { receipt, event } = result;
+    if (receipt.ok) {
+      confirmedUnits += Math.abs(receipt.delta);
+      return [];
+    }
+    failed++;
+    if (receipt.code === "CANCELLED") return [{ ...line, code: "", error: "" }];
+    const conflict = receipt.code === "CONFLICT";
+    return [{ ...line, code: receipt.code, error: receipt.error,
+      ...(conflict && { picked: false, conflictId: event.eventId }) }];
+  });
+  return { remaining, confirmedUnits, failed };
+}
+
+const emptyCart = () => ({ revision: "", lines: [], pending: null });
+const cartStorageError = "Cannot read or save this cart. Check browser storage and reload before picking.";
+
+// Compare and replace inside the same IndexedDB transaction. A second tab
+// cannot turn a stale, already confirmed cart into a new set of event IDs.
+async function cartRecord(db, prior, update) {
+  return db.run(["cart"], update ? "readwrite" : "readonly", async ({ cart }) => {
+    const stored = (await idb(cart.get("current"))) ?? emptyCart();
+    if (!validCart(stored)) throw problem(cartStorageError, "STORAGE");
+    if (!update) return stored;
+    if (stored.revision !== prior.revision) {
+      throw problem("The cart changed in another tab. Review the updated list.", "STALE");
+    }
+    const next = { ...update, revision: makeId() };
+    if (!validCart(next)) throw problem("Check the saved cart before continuing.", "STORAGE");
+    await idb(cart.put(next, "current"));
+    return next;
+  });
+}
+
+function usePickCart(cache, rows, accessKey, online, beep) {
+  const db = useMemo(() => cacheDatabase(PICK_DB), []);
+  const [record, setRecord] = useState(null);
+  const [selection, setSelection] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const gate = useRef(false), job = useRef(null), channel = useRef(null);
+  const readToken = useRef(null), dirty = useRef(false);
+  const connected = !!accessKey && rows !== null;
+  const pending = record?.pending;
+  const reason = connected && record && !pending && selection?.revision === record.revision
+    ? selection.value : "";
+  const byTarget = useMemo(() => new Map((rows || []).map(row => [destinationKey(row), row])), [rows]);
+  const warn = useCallback(text => setNotice({ error: true, text }), []);
+
+  const load = useCallback(async () => {
+    if (gate.current) { dirty.current = true; return; }
+    const version = {};
+    readToken.current = version;
+    try {
+      const saved = await cartRecord(db);
+      if (version === readToken.current) setRecord(saved);
+    } catch {
+      if (version === readToken.current) { setRecord(null); warn(cartStorageError); }
+    }
+  }, [db, warn]);
+
+  useEffect(() => {
+    void load();
+    let bus;
+    try {
+      bus = new BroadcastChannel(PICK_DB);
+      channel.current = bus;
+      bus.onmessage = load;
+    } catch { /* Resume also checks the revision. */ }
+    function resume() { if (!document.hidden) void load(); }
+    window.addEventListener("pageshow", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      readToken.current = null;
+      bus?.close();
+      channel.current = null;
+      window.removeEventListener("pageshow", resume);
+      document.removeEventListener("visibilitychange", resume);
+      job.current?.abort();
+      db.close();
+    };
+  }, [db, load]);
+
+  useEffect(() => {
+    if (!notice || notice.error) return;
+    const timer = setTimeout(() => setNotice(null), 3500);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const lines = useMemo(() => {
+    if (!record || !connected) return [];
+    return record.lines.map(line => {
+      const row = byTarget.get(destinationKey(line));
+      const current = sameTarget(row, line) ? row : null;
+      const limit = pickLimit(current, reason);
+      const issue = !current ? "This part or bin changed. Remove it and find the part again." :
+        current.stockIssue || (line.count <= limit ? "" : reason === "Restock"
+          ? "The resulting stock is too large."
+          : "Only " + limit + " available. Reduce the quantity or choose Restock.");
+      const resolved = line.code === "NEGATIVE" && current && !current.stockIssue &&
+        (reason === "Restock" || current.quantity >= line.count);
+      return { ...line, current, limit, issue, error: resolved ? "" : line.error };
+    }).sort(routeOrder);
+  }, [record, connected, byTarget, reason]);
+  const units = lines.reduce((n, line) => n + line.count, 0);
+  const { pickedCount, targetLines, targetUnits } = cartSelection(lines);
+  const [inspection, setInspection] = useState(null);
+  const [typing, setTyping] = useState(false);
+  const unresolved = pending && inspection?.revision === record.revision ? inspection.receipts : null;
+  const locked = !connected || !record || !!pending || editing || saving;
+  const canSubmit = !typing && !!targetUnits && REASONS.includes(reason) && !locked && online && targetLines.every(line =>
+    !line.issue && line.count <= line.limit && !["STOCK", "CHANGED"].includes(line.code));
+
+  function chooseReason(value) {
+    if (!value) setSelection(null);
+    else if (!locked && REASONS.includes(value)) setSelection({ value, revision: record.revision });
+  }
+
+  function finish() {
+    gate.current = false;
+    setSaving(false);
+    setEditing(false);
+    if (dirty.current) { dirty.current = false; void load(); }
+  }
+
+  async function persist(before, next) {
+    const saved = await cartRecord(db, before, next);
+    setRecord(saved);
+    try { channel.current?.postMessage("changed"); } catch { /* Already durable. */ }
+    return saved;
+  }
+
+  async function edit(next, message) {
+    if (gate.current || locked) return;
+    gate.current = true;
+    readToken.current = null;
+    setEditing(true);
+    setNotice(null);
+    try {
+      const saved = await persist(record, { lines: next, pending: null });
+      // Keep the current reason through this tab's quantity and checkbox edits.
+      // Foreign revisions, a cleared cart and a new session start unselected.
+      const expanded = record.lines.some(x => x.picked) && !next.some(x => x.picked);
+      setSelection(previous => !expanded && next.length && previous?.revision === record.revision
+        ? { ...previous, revision: saved.revision } : null);
+      if (message) setNotice({ text: message });
+    } catch (error) {
+      dirty.current = true;
+      warn(error.code === "STALE" ? error.message : cartStorageError);
+    } finally { finish(); }
+  }
+
+  function availability(item) {
+    const row = byTarget.get(destinationKey(item));
+    const line = lines.find(x => destinationKey(x) === destinationKey(item));
+    const count = line?.count || 0;
+    const limit = sameTarget(row, item) ? Math.min(pickLimit(row, reason), pickLimit(item, reason)) : 0;
+    const blocked = locked || !limit || count >= limit || (!line && lines.length >= MAX_LINES) ||
+      (line && (!sameTarget(item, line) || ["STOCK", "CHANGED", "CONFLICT"].includes(line.code)));
+    return { count, blocked: !!blocked, limit };
+  }
+
+  function add(item) {
+    if (availability(item).blocked) return;
+    const existing = record.lines.find(line => sameTarget(item, line));
+    const next = existing
+      ? record.lines.map(line => line === existing ? resize(line, line.count + 1) : line)
+      : [...record.lines, { ...pickTarget(item), title: partTitle(item), picked: false,
+          count: 1, code: "", error: "" }];
+    void edit(next, item.sku + " added to cart.");
+  }
+
+  function resize(line, count) {
+    // Unchecking the last picked row here would silently switch to Confirm All.
+    return { ...line, count, code: "", error: "" };
+  }
+
+  function change(line, action, amount) {
+    if (locked) return;
+    if (action === "set" && (!Number.isSafeInteger(amount) || amount < 1 || amount > line.limit)) {
+      warn(line.limit ? "Enter 1–" + line.limit + " units." : "Choose Restock to add stock.");
+      return;
+    }
+    if (action === "set" && amount === line.count) return;
+    const next = record.lines.flatMap(x => {
+      if (!sameTarget(x, line)) return [x];
+      if (action === "dismiss") return x.code === "CONFLICT" ? [] : [x];
+      if (x.code === "CONFLICT") return [x];
+      if (action === "remove") return [];
+      if (action === "picked") return [{ ...x, picked: !x.picked }];
+      const count = action === "set" ? amount : action === -1 ? x.count - 1 : x.count + 1;
+      return count > 0 && (count < x.count || count <= line.limit) ? [resize(x, count)] : [x];
+    });
+    void edit(next, action === "dismiss" ? "Conflict dismissed locally. ScanLog was not changed." : "");
+  }
+
+  async function submit(settle = "") {
+    if (settle && (!unresolved || !["retry", "cancel"].includes(settle))) return;
+    const checking = !!pending;
+    if (gate.current || !record || !accessKey || !online || navigator.onLine === false ||
+        (!checking && !canSubmit)) return;
+    gate.current = true;
+    readToken.current = null;
+    setSelection(null);
+    setSaving(true);
+    setNotice(null);
+    try {
+      // Keep another tab from checking a submission while its POST is in
+      // flight. IndexedDB still enforces the revision check without Web Locks.
+      if (navigator.locks?.request) {
+        await navigator.locks.request(PICK_DB + ":submit", { ifAvailable: true }, lock => {
+          if (lock) return send(checking, settle);
+          dirty.current = true;
+          warn("Another tab is confirming this cart. Wait for it to finish.");
+        });
+      } else await send(checking, settle);
+    } catch {
+      dirty.current = true;
+      warn("Could not open the cart. Review the saved items before trying again.");
+    } finally {
+      job.current = null;
+      finish();
+    }
+  }
+
+  async function send(checking, settle) {
+    let ticket = record, sent = false, recovering = checking;
+    try {
+      const items = pending || targetLines.map(line => cartEvent(line, reason));
+      // A write is allowed only after its exact payload has committed locally.
+      if (!checking) ticket = await persist(record, { lines: record.lines, pending: items });
+      const controller = new AbortController();
+      job.current = controller;
+      sent = true;
+      const post = extra => request({ action: "batch_adjust", items: JSON.stringify(items), ...extra },
+        accessKey, controller);
+      let checkOnly = checking && !settle;
+      let data;
+      const verify = () => {
+        if (!validPickResponse(data, items, checkOnly)) throw problem("Unmatched cart receipt.", "PROTOCOL");
+      };
+      // A different tab may have reconciled an old review already. Do not
+      // send a settlement based on a stale UI even if Web Locks are missing.
+      if (checking && (await cartRecord(db)).revision !== ticket.revision) {
+        throw problem("Cart changed. Review the updated list.", "STALE");
+      }
+      try {
+        data = await post(checkOnly ? { replayOnly: "1" } : settle ? { settle } : {});
+      } catch (error) {
+        if (!error.rejectedByServer || error.code !== "CONFLICT" || checking) throw error;
+        // A pre-write journal mismatch refused this entire new submission.
+        // Verify every ID, then close any unlogged siblings before editing.
+        recovering = true;
+        checkOnly = true;
+        data = await post({ replayOnly: "1" });
+      }
+      verify();
+      // A conflict can first appear on a status check after a lost rejection.
+      // Close any absent sibling IDs without applying them, then unlock those rows.
+      if (checkOnly && data.receipts.some(r => r.code === "CONFLICT") &&
+          data.receipts.some(r => r.code === "UNCONFIRMED")) {
+        checkOnly = false;
+        data = await post({ settle: "cancel" });
+        verify();
+      }
+      if (data.receipts.some(r => r.code === "UNCONFIRMED")) {
+        setInspection({ revision: ticket.revision, receipts: data.receipts });
+        warn("Some changes are unconfirmed. Retry the original IDs or cancel the missing changes.");
+        return;
+      }
+      setInspection(null);
+      const { remaining, confirmedUnits, failed } = reconcileCart(ticket, data.receipts);
+      // If a local save fails, leave the durable ticket available for read-only
+      // recovery. A cache refresh can never cause another stock change.
+      await persist(ticket, { lines: remaining, pending: null });
+      try {
+        cache.confirmed(data.receipts.filter(r => isNonnegativeInt(r.quantity)));
+        if (data.receipts.some(r => r.quantity === null)) void cache.refresh(true);
+      } catch { void cache.refresh(true); }
+      const cancelled = data.receipts.filter(r => r.code === "CANCELLED").length;
+      const conflicts = failed - cancelled;
+      const summary = confirmedUnits + (confirmedUnits === 1 ? " unit confirmed." : " units confirmed.");
+      setNotice({ error: !!conflicts, text: summary +
+        (cancelled ? " Cancelled lines: " + cancelled + "." : "") +
+        (conflicts ? " Review " + conflicts + (conflicts === 1 ? " line." : " lines.") : "") });
+      beep(conflicts ? "error" : "saved");
+    } catch (error) {
+      if (error.code === "AUTH") cache.rejected(error);
+      // Only an explicit pre-write rejection can release a new submission.
+      // Network failures, malformed replies and failed checks keep the ticket.
+      if (!recovering && error.rejectedByServer &&
+          ["BUSY", "AUTH", "SETUP", "ACTION", "BATCH", "EVENT", "ADJUST", "SKU"].includes(error.code)) {
+        try { await persist(ticket, { lines: ticket.lines, pending: null }); }
+        catch { dirty.current = true; }
+        warn(error.message);
+      } else {
+        dirty.current = true;
+        warn(error.code === "STALE" ? error.message : !sent ? cartStorageError :
+          (error.message || "Confirmation unavailable.") + " Check stock changes before retrying.");
+      }
+      beep("error");
+    }
+  }
+
+  return { record: connected ? record : null, connected, lines, units, pending: connected && pending,
+    reason, chooseReason, pickedCount, targetUnits, setTyping,
+    unresolved: connected ? unresolved : null,
+    saving, editing, locked, canSubmit, availability, add, change, submit,
+    notice: connected ? notice : null, load, byTarget };
+}
+
+function CartNotice() {
+  const { notice } = useContext(PickContext);
+  if (!notice) return null;
+  return <p role="status" className={"inv-cart-note " + (notice.error ? "inv-bad" : "inv-good")}>{notice.text}</p>;
+}
+
+function CartAdd({ item, compact = false, disabled = false }) {
+  const cart = useContext(PickContext);
+  const { count, blocked, limit } = cart.availability(item);
+  const title = partTitle(item);
+  const full = !count && cart.lines.length >= MAX_LINES;
+  const note = cart.pending ? "Check stock changes in Cart" : full ? "Cart has 30 lines" :
+    count ? count + " in cart" : !limit ? (item.quantity === 0 ? "Out of stock" : "Unavailable") :
+    item.quantity === 0 ? "Restock only" : "";
+  const label = "Add to Cart · " + title + " · " + item.sku + (note ? " · " + note : "");
+  return <button type="button" className={compact ? "inv-quick-add" : "inv-add-cart"}
+    aria-label={label} disabled={disabled || blocked} onClick={() => cart.add(item)}>
+    <Icon name="plus" size={20} />
+    {!compact && <>Add to Cart{note && <small> · {note}</small>}</>}
+    {compact && !!count && <span className="inv-added-count">{count}</span>}
+  </button>;
+}
+
+function PartTile({ item, open, focusRef }) {
+  const cart = useContext(PickContext);
+  const current = cart.byTarget.get(destinationKey(item));
+  const card = sameTarget(current, item) ? current : item;
+  const bin = binLabel(card);
+  return <article className="inv-part-tile">
+    <button type="button" className="inv-result-card" onClick={open} ref={focusRef}>
+      <span className="inv-thumb"><PartPhoto match={card} thumbnail /></span>
+      <span className="inv-result-title">{partTitle(card)}</span>
+      <span className="inv-model">{card.sheetName}</span>
+      <span className="inv-tile-id">{card.sku || "No SKU"}{bin && " · " + bin}</span>
+      <span className={"inv-tile-stock " + (pickLimit(card, "Shipped") ? "inv-good" : "inv-warn")}>
+        <span className="inv-stock-badge">{card.stockIssue || !isNonnegativeInt(card.quantity) ? "Read only" :
+          card.quantity === 0 ? "0 in stock · Restock" : card.quantity + " in stock"}</span>
+      </span>
+    </button>
+    <CartAdd item={card} compact />
+  </article>;
+}
+
+const categoryHeaders = new Set(["category", "group", "type", "system"]);
+const cleanLabel = value => value.trim().replace(/\s+/g, " ");
+const initialBrowse = { model: "", category: "", limit: PAGE_SIZE };
+
+function groupModels(rows) {
+  const groups = new Map();
+  for (const row of rows || []) {
+    if (!groups.has(row.sheetName)) groups.set(row.sheetName, []);
+    groups.get(row.sheetName).push(row);
+  }
+  return groups;
+}
+
+function groupCategories(parts) {
+  const groups = new Map(), blanks = [];
+  for (const row of parts) {
+    const seen = new Set();
+    row.headers.forEach((header, i) => {
+      if (!categoryHeaders.has(cleanLabel(header).toLowerCase())) return;
+      const label = cleanLabel(row.values[i]), id = label.toLowerCase();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      if (!groups.has(id)) groups.set(id, { label: id === "all" ? label + " (category)" : label, parts: [] });
+      groups.get(id).parts.push(row);
+    });
+    if (!seen.size) blanks.push(row);
+  }
+  if (groups.size < 2) return new Map();
+  const sorted = new Map([...groups].sort(([, a], [, b]) =>
+    a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" })));
+  if (blanks.length) sorted.set("", { label: groups.has("other") ? "Uncategorized" : "Other", parts: blanks });
+  return new Map([...sorted].map(([id, group]) => [id ? "category:" + id : "uncategorized", group]));
+}
+
+function CatalogEmpty({ hasKey, online, connect }) {
+  const cache = useContext(CatalogContext);
+  const info = useSyncExternalStore(cache.subscribe, cache.snapshot);
+  const loading = info.syncing || info.hydrating;
+  return <div className="inv-empty inv-stack">
+    <Icon name="catalog" size={38} />
+    <h2>{!hasKey ? "Connect your inventory" : loading ? "Loading catalog…" :
+      info.time ? "No parts in the catalog" : "Catalog unavailable"}</h2>
+    <p className="inv-hint" role="status">{!hasKey ? "Enter your access key to browse items and start picking." :
+      info.error || (!online ? "Connect to load the catalog on this device." :
+        loading ? "Preparing your model list." : "Check the inventory tabs and sync again.")}</p>
+    {!loading && hasKey && <button type="button" disabled={!online} onClick={() => void cache.refresh(true)}>
+      <Icon name="sync" size={18} />Sync Catalog
+    </button>}
+    {!loading && <button type="button" className="inv-primary" onClick={connect}>Connection &amp; queue</button>}
+  </div>;
+}
+
+function Catalog({ rows, hasKey, online, view, setView, open, connect, scroll }) {
+  const groups = useMemo(() => groupModels(rows), [rows]);
+  const parts = groups.get(view.model);
+  const categories = useMemo(() => groupCategories(parts || []), [parts]);
+  const category = categories.has(view.category) ? view.category : "";
+  const filtered = categories.get(category)?.parts || parts;
+  const pane = useRef(null);
+  useLayoutEffect(() => {
+    const node = pane.current;
+    node.scrollTop = scroll.current;
+    return () => { scroll.current = node.scrollTop; };
+  }, [scroll]);
+  function browse(next) {
+    pane.current.scrollTop = 0;
+    scroll.current = 0;
+    setView(next);
+  }
+  return <section className="inv-scroll inv-browse" ref={pane} aria-label="Catalog">
+    <CartNotice />
+    {!groups.size ? <CatalogEmpty hasKey={hasKey} online={online} connect={connect} /> :
+      !parts ? <>
+        <div className="inv-browse-head">
+          <h2>Catalog</h2><span className="inv-hint">{groups.size} {groups.size === 1 ? "model" : "models"}</span>
+        </div>
+        <div className="inv-grid inv-model-grid">
+          {Array.from(groups, ([name, list]) => <button key={name} type="button" className="inv-model-card"
+            onClick={() => browse({ ...initialBrowse, model: name })}>
+            <span className="inv-model-icon"><Icon name="folder" size={36} /></span>
+            <strong>{name}</strong>
+            <span className="inv-model-meta">{list.length} {list.length === 1 ? "part" : "parts"} <Icon name="arrow" size={17} /></span>
+          </button>)}
+        </div>
+      </> : <>
+        <div className="inv-browse-head">
+          <button type="button" className="inv-icon" aria-label="Back to catalog" onClick={() => browse(initialBrowse)}>
+            <Icon name="left" />
+          </button>
+          <h2>{view.model}</h2>
+          <span className="inv-hint" role="status">{filtered.length} {filtered.length === 1 ? "part" : "parts"}</span>
+        </div>
+        {!!categories.size && <div className="inv-categories" role="group" aria-label="Part categories">
+          {[["", { label: "All" }], ...categories].map(([id, group]) => <button key={id} type="button"
+            aria-pressed={category === id} onClick={e => {
+              browse({ model: view.model, category: id, limit: PAGE_SIZE });
+              e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }}>{group.label}</button>)}
+        </div>}
+        <div className="inv-grid inv-model-parts inv-part-grid">
+          {filtered.slice(0, view.limit).map(item => <PartTile key={destinationKey(item)} item={item}
+            open={() => open(item)} />)}
+        </div>
+        {filtered.length > view.limit && <button type="button" className="inv-show-more"
+          onClick={() => setView(previous => ({ ...previous, limit: previous.limit + PAGE_SIZE }))}>
+          Show more ({filtered.length - view.limit} remaining)
+        </button>}
+      </>}
+  </section>;
+}
+
+function CartQuantity({ line, name, disabled }) {
+  const { change, setTyping } = useContext(PickContext);
+  const [draft, setDraft] = useState(null);
+  const cancel = useRef(false);
+  const amount = stockAmount(draft || "");
+  const invalid = draft !== null && (!amount || amount > line.limit);
+  useEffect(() => () => setTyping(false), [setTyping]);
+  return <input type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off"
+    aria-label={"Units for " + name} aria-invalid={invalid} enterKeyHint="done"
+    disabled={disabled} value={draft ?? line.count}
+    onFocus={e => { cancel.current = false; setTyping(true); e.currentTarget.select(); }}
+    onChange={e => setDraft(e.target.value)}
+    onKeyDown={e => {
+      if (e.key === "Escape" || e.key === "Enter") {
+        e.preventDefault();
+        cancel.current = e.key === "Escape";
+        e.currentTarget.blur();
+      }
+    }}
+    onBlur={() => {
+      setTyping(false);
+      setDraft(null);
+      if (draft !== null && !cancel.current) change(line, "set", amount);
+    }} />;
+}
+
+function PickRow({ line, open }) {
+  const { change, locked } = useContext(PickContext);
+  const { current, count, limit, picked, sku, sheetName, error, code, issue } = line;
+  const conflict = code === "CONFLICT";
+  const stale = conflict || code === "CHANGED" || code === "STOCK";
+  const errorId = "cart-error-" + line.sheetId + "-" + line.row;
+  const title = current ? partTitle(current) : line.title;
+  const name = sku + " · " + sheetName + " · " + (binLabel(line) || "Unbinned");
+  return <li className={"inv-pick-line" + (picked ? " is-picked" : "") + (error || issue ? " has-conflict" : "")}>
+    <div className="inv-pick-top">
+      <span className="inv-bin"><Icon name="bin" size={16} />{binLabel(line) || "Unbinned"}</span>
+      {!conflict && <button type="button" className="inv-icon inv-remove" disabled={locked} aria-label={"Remove " + name}
+        onClick={() => change(line, "remove")}><Icon name="close" size={20} /></button>}
+    </div>
+    <button type="button" className="inv-pick-details" disabled={!current || locked || stale} onClick={() => open(current)}>
+      <span className="inv-thumb">{current ? <PartPhoto match={current} thumbnail /> :
+        <span className="inv-placeholder"><Icon name="image" /></span>}</span>
+      <span className="inv-pick-info">
+        <strong>{title}</strong>
+        <span>{sku} · {sheetName}</span>
+        {isNonnegativeInt(current?.quantity) && <small>{current.quantity} in stock</small>}
+      </span>
+    </button>
+    <div className="inv-pick-controls">
+      <label className="inv-picked">
+        <input type="checkbox" checked={picked} disabled={locked || (!picked && (stale || !current))}
+          aria-label={"Picked " + name} aria-describedby={error || issue ? errorId : undefined}
+          onChange={() => change(line, "picked")} />Picked
+      </label>
+      <div className="inv-stepper" role="group" aria-label={"Quantity for " + name}>
+        <button type="button" disabled={locked || stale || count <= 1} aria-label={"Decrease " + name}
+          onClick={() => change(line, -1)}><Icon name="minus" size={18} /></button>
+        <CartQuantity line={line} name={name} disabled={locked || stale} />
+        <button type="button" disabled={locked || stale || count >= limit} aria-label={"Increase " + name}
+          onClick={() => change(line, 1)}><Icon name="plus" size={18} /></button>
+      </div>
+    </div>
+    {(error || issue) && <div role="alert" id={errorId} className="inv-line-error">
+      <p className="inv-bad">{error || issue}</p>
+      {conflict ? <>
+        <small>Event {line.conflictId}. Check ScanLog before entering another change.</small>
+        <button type="button" disabled={locked} onClick={() => change(line, "dismiss")}>Dismiss conflicted line</button>
+      </> : stale && <small>Remove this line and add the verified part again.</small>}
+    </div>}
+  </li>;
+}
+
+function PickCart({ online, hasKey, open, connect, browse, stock }) {
+  const cart = useContext(PickContext);
+  const { lines, pending, saving, connected, reason, pickedCount, targetUnits } = cart;
+  const checkout = useRef(null);
+  const pendingUnits = pending ? pending.reduce((sum, event) => sum + Math.abs(event.delta), 0) : 0;
+  const confirmLabel = (pickedCount ? "Confirm Picked" : "Confirm All") +
+    " (" + targetUnits + (targetUnits === 1 ? " unit)" : " units)");
+  return <section className="inv-scroll inv-pick" aria-label="Warehouse pick cart">
+    <div className="inv-browse-head">
+      <h2>Pick cart</h2>
+      {!!lines.length && <span className="inv-hint" role="status">{pickedCount} / {lines.length} picked</span>}
+    </div>
+    <CartNotice />
+    {!connected ? <CatalogEmpty hasKey={hasKey} online={online} connect={connect} /> :
+      !cart.record ? <button type="button" onClick={() => void cart.load()}>Reload cart</button> :
+      !lines.length ? <div className="inv-empty inv-stack">
+        <Icon name="cart" size={40} />
+        <h3>Your cart is empty</h3>
+        <p className="inv-hint">Add parts from a model, search result or scan.</p>
+        <button type="button" className="inv-primary" onClick={browse}>Browse catalog</button>
+      </div> : <>
+        {pending && <div className="inv-check-cart inv-stack" role="status">
+          <strong>{pending[0].reason} · {pendingUnits} {pendingUnits === 1 ? "unit" : "units"}</strong>
+          <p>{saving ? "Waiting for Sheets…" : "Confirmation missing. Check the original IDs without changing stock again."}</p>
+        {cart.unresolved && <>
+          {cart.unresolved.map(r => <small key={r.eventId}>{r.sku} · {r.replayed ? "Recorded" : r.error}</small>)}
+          <button type="button" disabled={!online || saving} onClick={() => void cart.submit("retry")}>
+            Retry same changes
+          </button>
+          <button type="button" disabled={!online || saving} onClick={() => void cart.submit("cancel")}>
+            Cancel unconfirmed changes
+          </button>
+        </>}
+          <button type="button" className="inv-primary" disabled={!online || saving} onClick={() => void cart.submit()}>
+            {saving ? "Checking…" : "Check stock changes"}
+          </button>
+        </div>}
+      {!pending && <div className="inv-pick-summary">
+        <span aria-live="polite">{pickedCount ? "Picked" : "All"} · {targetUnits} {targetUnits === 1 ? "unit" : "units"}
+          {reason && " · " + reason}</span>
+        <button type="button" onClick={() => {
+          checkout.current?.scrollIntoView({ block: "nearest" });
+          checkout.current?.focus({ preventScroll: true });
+        }}>Review</button>
+      </div>}
+        <ol className="inv-pick-list">
+          {lines.map(line => <PickRow key={destinationKey(line)} line={line} open={open} />)}
+        </ol>
+        {!online && <p className="inv-warn">Cart saved on this device. Connect to confirm stock.</p>}
+        {!pending && <div ref={checkout} tabIndex={-1} className="inv-pick-checkout inv-stack">
+          <strong>Reason</strong>
+          <ReasonOptions className="inv-pick-reasons" value={reason} onChange={cart.chooseReason}
+            disabled={saving || cart.editing} />
+          <p className="inv-pick-note inv-hint" role="status">
+            {!reason ? SELECT_REASON : !cart.canSubmit && !cart.locked && online
+              ? (pickedCount ? "Review the highlighted picked lines." : "Review the highlighted lines.")
+              : reason + " · " + signed(reason === "Restock" ? targetUnits : -targetUnits) +
+                (targetUnits === 1 ? " unit" : " units")}
+          </p>
+          {stock.pending && <p className="inv-warn">Check the pending single stock change first.</p>}
+          <button type="button" className="inv-primary inv-deduct"
+            disabled={!cart.canSubmit || !!stock.pending || stock.saving || stock.loading || !!stock.warning}
+            onClick={() => void cart.submit()}>
+            {saving ? "Confirming…" : confirmLabel}
+          </button>
+        </div>}
+      </>}
+  </section>;
+}
+
+// Keep keystrokes local so typing never rerenders a 120-card model.
+function ShopSearch({ busy, scan }) {
+  const [query, setQuery] = useState("");
+  return (
+      <form className="inv-search" role="search" onSubmit={e => {
+        e.preventDefault();
+        if (busy || query.trim().length < 2) return;
+        e.currentTarget.querySelector("input").blur();
+        void scan("search", query);
+      }}>
+        <input type="search" aria-label="Search inventory" placeholder="Search SKU, part, model or bin..."
+          value={query} onChange={e => setQuery(e.target.value)} disabled={!!busy}
+          autoComplete="off" autoCorrect="off" spellCheck={false} enterKeyHint="search" />
+        <button type="submit" aria-label="Search" disabled={!!busy || query.trim().length < 2}>
+          <Icon name="search" size={20} />Search
+        </button>
+      </form>
+  );
+}
+
+function ShopNavigation({ activeTab, select }) {
+  const cart = useContext(PickContext);
+  return <nav className="inv-tabs" aria-label="Shop Inventory">
+    {["catalog", "scan", "cart"].map(tab => <button type="button" key={tab}
+      aria-current={activeTab === tab ? "page" : undefined} onClick={() => select(tab)}>
+      <Icon name={tab} size={23} />
+      {tab === "cart" ? <span aria-live="polite">Cart ({cart.units})</span> : tab === "catalog" ? "Catalog" : "Scan"}
+    </button>)}
+  </nav>;
 }
 
 function ResultsGrid({ data, matches, select, lastIndex, close }) {
   const focusRef = useRef(null);
   const term = data.action === "search" ? data.query : data.sku;
-  return <Panel title={matches.length + " results for “" + term + "”"} close={close} focusRef={focusRef}>
-    {data.truncated && <p className="sku-hint">Showing the first {matches.length}. Narrow your search for more.</p>}
-    <div className="sku-grid">
-      {matches.map((match, i) => (
-        <button type="button" key={i} className="sku-result-card" onClick={() => select(i)}
-          ref={lastIndex === i ? focusRef : null}>
-          <span className="sku-thumb"><PartPhoto match={match} thumbnail /></span>
-          <span className="sku-result-title">{match.values[titleColumn(match)] || match.sku || data.sku || "Untitled part"}</span>
-          <span className="sku-model">{match.sheetName}</span>
-        </button>
-      ))}
+  return <Panel className="inv-results-panel" title={matches.length + " results for “" + term + "”"} close={close} focusRef={focusRef}>
+    {data.truncated && <p className="inv-hint">Showing the first {matches.length}. Narrow your search for more.</p>}
+    <CartNotice />
+    <div className="inv-grid inv-results-grid inv-part-grid">
+      {matches.map((match, i) => <PartTile item={match} key={destinationKey(match)}
+        open={() => select(i)} focusRef={lastIndex === i ? focusRef : null} />)}
     </div>
   </Panel>;
 }
 
-// Keep one result set across both screens. Remount each detail to discard its draft.
+// Keep zoom for this result set. Remount each detail to discard stock drafts,
+// release the previous photo URL and prevent old loads replacing a new image.
 function LookupResults({ data, close, stock, online, restock, unsure }) {
   const [matches, setMatches] = useState(data.matches);
   const [selectedIndex, select] = useState(matches.length === 1 ? 0 : null);
   const [lastIndex, remember] = useState(null);
+  const [enlarged, setEnlarged] = useState(false);
 
   function updateQuantity(quantity) {
     setMatches(old => old.map((match, i) => i !== selectedIndex ? match : {
@@ -1986,6 +2897,7 @@ function LookupResults({ data, close, stock, online, restock, unsure }) {
     return <ResultsGrid data={data} matches={matches} select={select} lastIndex={lastIndex} close={close} />;
   }
   return <Inventory key={selectedIndex} restock={restock} unsure={unsure} item={matches[selectedIndex]} index={selectedIndex}
+    enlarged={enlarged} onToggleEnlarge={() => setEnlarged(value => !value)}
     count={matches.length} data={data} close={close} stock={stock} online={online}
     updateQuantity={updateQuantity} page={next => {
       if (stock.saving) return;
@@ -1994,7 +2906,11 @@ function LookupResults({ data, close, stock, online, restock, unsure }) {
     }} />;
 }
 
-function Inventory({ item, index, count, data, close, stock, online, updateQuantity, page, restock, unsure }) {
+function Inventory({ item: selected, index, count, data, close, stock, online, updateQuantity, page,
+  restock, unsure, enlarged, onToggleEnlarge }) {
+  const cart = useContext(PickContext);
+  const fresh = cart.byTarget.get(destinationKey(selected));
+  const item = sameTarget(fresh, selected) ? fresh : selected;
   const [reason, selectReason] = useState(restock ? "Restock" : null);
   const [pendingDelta, setPendingDelta] = useState(null);
   const [custom, setCustom] = useState("");
@@ -2009,7 +2925,7 @@ function Inventory({ item, index, count, data, close, stock, online, updateQuant
   const previous = stock.pending;
   const same = previous && previous.sheetName === sheetName && previous.row === row &&
     previous.sku === sku && previous.sheetId === sheetId && previous.binSnapshot === binSnapshot;
-  const blocked = !!unavailable || !online || stock.saving || !!previous;
+  const blocked = stock.loading || !!stock.warning || !!unavailable || !online || stock.saving || !!previous || !!cart.pending || cart.saving;
   const canApply = delta => validDelta(delta, reason) && hasQty && isNonnegativeInt(quantity + delta) &&
     (reason !== "Repair" || delta === -1);
   const preview = canApply(pendingDelta);
@@ -2026,13 +2942,16 @@ function Inventory({ item, index, count, data, close, stock, online, updateQuant
   function stockNote() {
     if (stock.saving) return "Saving stock…";
     if (status) return status.text;
+    if (stock.warning) return stock.warning;
     if (unavailable) return unavailable;
+    if (cart.pending || cart.saving) return "Check the pending stock changes in Cart first.";
     if (!online) return "Connect to change stock.";
     if (previous) return "Resolve the last stock change first.";
     if (customError) return customError;
     if (preview) return reason + " · " + signed(pendingDelta) + (Math.abs(pendingDelta) === 1 ? " unit" : " units");
+    if (!reason) return SELECT_REASON;
     if (quantity === 0 && reason !== "Restock") return "Out of stock. Choose Restock to add units.";
-    return reason ? "Choose a quantity." : "Select a reason to change stock.";
+    return "Choose a quantity.";
   }
 
   function chooseReason(next) {
@@ -2068,63 +2987,74 @@ function Inventory({ item, index, count, data, close, stock, online, updateQuant
     }
   }
 
-  const allResults = count > 1 && <button type="button" className="sku-all-results"
+  const allResults = count > 1 && <button type="button" className="inv-all-results"
     disabled={stock.saving} onClick={() => page(null)}>All results ({count})</button>;
-  return <Panel title="Inventory" headerAction={allResults} close={close} locked={stock.saving}>
-    <div className="sku-part">
-      <PartPhoto match={item} />
-      <div className="sku-identity">
+  return <Panel className="inv-inventory-panel" title="Inventory" headerAction={allResults} close={close} locked={stock.saving}>
+    <div className="inv-part">
+      <PartPhoto match={item} enlarged={enlarged} onToggleEnlarge={onToggleEnlarge} />
+      <div className="inv-identity">
         <strong>{sku || "No SKU"}</strong>
-        {unsure && <small className="sku-warn">Check this SKU against the label before confirming.</small>}
+        {unsure && <small className="inv-warn">Check this SKU against the label before confirming.</small>}
         {titleIndex >= 0 && <b>{values[titleIndex]}</b>}
-        <span>{sheetName} · Row {row}</span>
+        <div className="inv-model-row">
+          <span className="inv-model">{sheetName}</span>
+          {link && !stock.saving && <a className="inv-icon inv-sheet-link" href={url}
+            target="_blank" rel="noopener noreferrer" aria-label="Open row in Google Sheets"
+            title="Open in Google Sheets"><Icon name="external" size={19} /></a>}
+        </div>
       </div>
     </div>
-    {count > 1 && <div className="sku-pages">
+    {count > 1 && <div className="inv-pages">
       <button type="button" disabled={!index || stock.saving} onClick={() => page(index - 1)}>Previous</button>
       <span>{index + 1} / {count}{data.truncated ? "+" : ""}</span>
       <button type="button" disabled={index + 1 === count || stock.saving} onClick={() => page(index + 1)}>Next</button>
     </div>}
-    {data.truncated && <p className="sku-hint">First {count} results. Narrow your search to see more.</p>}
-    <section className="sku-stock" aria-label="Stock adjustment" aria-busy={stock.saving}>
-      <div className="sku-balance" aria-live="polite" aria-atomic="true">
-        In stock: <strong>{hasQty ? quantity : "—"}</strong>
-        {preview && <span className="sku-good">→ {quantity + pendingDelta}</span>}
+    {data.truncated && <p className="inv-hint">First {count} results. Narrow your search to see more.</p>}
+    <div className="inv-inventory-cart">
+      <CartAdd item={item} disabled={stock.saving || !!stock.pending} />
+      <CartNotice />
+    </div>
+    <section className="inv-stock" aria-label="Stock adjustment" aria-busy={stock.saving}>
+      <div className="inv-reason-head">
+        <strong>Reason</strong>
+        <div className="inv-balance" aria-live="polite" aria-atomic="true">
+          In stock: <strong>{hasQty ? quantity : "—"}</strong>
+          {preview && <span className="inv-good">→ {quantity + pendingDelta}</span>}
+        </div>
       </div>
-      <div className="sku-reasons" role="group" aria-label="Reason">
-        {REASONS.map(r => <button key={r} type="button" aria-pressed={reason === r}
-          disabled={blocked} onClick={() => chooseReason(r)}>{r}</button>)}
-      </div>
+      <ReasonOptions className="inv-reasons" value={reason} onChange={chooseReason} disabled={blocked} />
       {reason && <>
-        <div className="sku-presets" role="group" aria-label="Change quantity">
+        <div className="inv-presets" role="group" aria-label="Change quantity">
           {PRESETS[reason].map(delta => <button type="button" key={delta}
             disabled={blocked || !canApply(delta)} aria-pressed={!custom && pendingDelta === delta}
             onClick={() => { setCustom(""); setPendingDelta(delta); }}>{signed(delta)}</button>)}
         </div>
-        {reason !== "Repair" && <label className={"sku-custom" + (custom && preview ? " is-selected" : "")}>
+        {reason !== "Repair" && <label className={"inv-custom" + (custom && preview ? " is-selected" : "")}>
           Custom {reason === "Restock" ? "+" : "−"}
           <input type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" enterKeyHint="done"
             placeholder="1–500" disabled={blocked} value={custom} aria-invalid={!!customError}
-            aria-describedby="sku-stock-note" onChange={e => enterCustom(e.target.value)}
+            aria-describedby="inv-stock-note" onChange={e => enterCustom(e.target.value)}
             onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
         </label>}
       </>}
-      <div id="sku-stock-note" role="status" className={"sku-stock-note " +
-        (customError || status?.error ? "sku-bad" : status ? "sku-good" : "sku-hint")}>
+      <div id="inv-stock-note" role="status" className={"inv-stock-note " +
+        (customError || status?.error ? "inv-bad" : status ? "inv-good" : "inv-hint")}>
         {stockNote()}
       </div>
-      {reason && <button type="button" className="sku-primary sku-confirm" disabled={blocked || !preview}
+      {reason && <button type="button" className="inv-primary inv-confirm" disabled={blocked || !preview}
         onClick={() => confirmChange()}>Confirm Change</button>}
-      {!stock.saving && same && <button type="button" className="sku-retry" disabled={!online}
+      {!stock.saving && same && <button type="button" className="inv-retry" disabled={!online}
         onClick={() => confirmChange(true)}>Retry same {signed(previous.delta)} · {previous.reason}</button>}
     </section>
-    <dl className="sku-fields">
+    <dl className="inv-fields">
       {headers.map((name, i) => ((i === qtyIndex && hasQty) || i === titleIndex) ? null :
         <div key={i}><dt>{name}</dt><dd>{values[i] || "—"}</dd></div>)}
     </dl>
-    <div className="sku-card-actions">
-      {link && !stock.saving && <a href={url} target="_blank" rel="noopener noreferrer">Open in Google Sheets <Icon name="external" size={17} /></a>}
-      <button type="button" className="sku-primary" disabled={stock.saving} onClick={close}><Icon name="scan" />Scan next</button>
+    <div className="inv-card-actions">
+      <button type="button" className="inv-primary" disabled={stock.saving} onClick={close}>
+        {cart.activeTab === "scan" ? <><Icon name="scan" />Scan next</> :
+          cart.activeTab === "cart" ? "Back to cart" : "Back to catalog"}
+      </button>
     </div>
   </Panel>;
 }
@@ -2151,8 +3081,11 @@ function reviewLines(lines, catalog) {
     const { sku, amount, eventId, capturedAt } = line;
     const choices = catalog.get(sku);
     const unknown = choices?.length === 0;
-    const match = choices?.length === 1 ? choices[0] :
-      choices?.find(m => destinationKey(m) === line.target);
+    const remembered = choices?.find(m => destinationKey(m) === line.target &&
+      (!line.targetSnapshot || sameTarget(m, line.targetSnapshot)));
+    const needsChoice = !!choices?.length && (choices.length > 1 || !!line.logOnly ||
+      (!!line.target && !remembered));
+    const match = remembered || (!needsChoice && choices?.length === 1 ? choices[0] : null);
     const delta = stockAmount(amount);
     const base = { sku, eventId, capturedAt, delta };
     const key = match && destinationKey(match);
@@ -2170,59 +3103,63 @@ function reviewLines(lines, catalog) {
         totals.set(key, after);
       }
     }
-    return { line, choices, match, unknown, delta, before, after, item, repeated, issue };
+    return { line, choices, match, unknown, delta, before, after, item, repeated, issue, needsChoice };
   });
 }
 
 function ReceivingLine({ review, index, update, remove, disabled }) {
-  const { line, choices, match, unknown, delta, before, after, item, repeated, issue } = review;
+  const { line, choices, match, unknown, delta, before, after, item, repeated, issue, needsChoice } = review;
   const { sku, amount, unsure } = line;
   const label = "SKU " + sku + ", line " + (index + 1);
   const invalid = !!amount && !delta;
-  return <article className="sku-batch-line sku-stack" aria-label={label}>
-    <div className="sku-batch-part">
-      <span className="sku-thumb">
+  return <article className="inv-batch-line inv-stack" aria-label={label}>
+    <div className="inv-batch-part">
+      <span className="inv-thumb">
         <PartPhoto key={match ? destinationKey(match) : "empty"} match={match || {}} thumbnail />
       </span>
-      <div className="sku-batch-identity">
+      <div className="inv-batch-identity">
         <strong>{match?.title || (unknown ? "Unknown SKU" : choices ? "Select a destination" : "Awaiting lookup")}</strong>
         <span>SKU {sku}</span>
-        {match && <span className="sku-model">{match.sheetName}</span>}
+        {match && <span className="inv-model">{match.sheetName}</span>}
         {match && <small>{match.bin ? (/^bin\b/i.test(match.bin) ? "" : "Bin ") + match.bin + " · " : ""}Row {match.row}</small>}
       </div>
-      <button type="button" className="sku-icon sku-remove" disabled={disabled}
+      <button type="button" className="inv-icon inv-remove" disabled={disabled}
         aria-label={"Remove " + label} onClick={remove}><Icon name="close" /></button>
     </div>
-    {unsure && <small className="sku-warn">Check the printed SKU and quantity. OCR confidence was low.</small>}
-    {choices?.length > 1 && <label className="sku-destination">
+    {unsure && <small className="inv-warn">Check the printed SKU and quantity. OCR confidence was low.</small>}
+    {needsChoice && <label className="inv-destination">
       Destination for {sku}
-      <select aria-label={"Destination for " + label} value={line.target || ""} disabled={disabled}
-        onChange={e => update({ target: e.target.value })}>
+      <select aria-label={"Destination for " + label} value={match ? line.target : ""} disabled={disabled}
+          onChange={e => {
+            const target = e.target.value;
+            const selected = choices.find(m => destinationKey(m) === target);
+            update({ target, targetSnapshot: selected && pickTarget(selected), logOnly: false });
+          }}>
         <option value="">Choose model and bin</option>
         {choices.map(m => <option key={destinationKey(m)} value={destinationKey(m)}>
           {m.sheetName} · {m.bin ? m.bin + " · " : ""}Row {m.row} · {m.title}
         </option>)}
       </select>
     </label>}
-    {unknown && <div className="sku-unmatched">
-      <strong className="sku-warn">Not found in inventory</strong>
+    {unknown && <div className="inv-unmatched">
+      <strong className="inv-warn">Not found in inventory</strong>
       <p>Skip this line or record the delivery in ScanLog without changing stock.</p>
-      <div className="sku-batch-options">
+      <div className="inv-batch-options">
         <button type="button" disabled={disabled} aria-pressed={!!line.logOnly}
-          onClick={() => update({ logOnly: !line.logOnly })}>Log only</button>
+          onClick={() => update({ logOnly: !line.logOnly, target: "", targetSnapshot: null })}>Log only</button>
         <button type="button" disabled={disabled} onClick={remove}>Skip</button>
       </div>
     </div>}
-    <div className="sku-batch-change">
-      <div className="sku-batch-preview" aria-live="polite">
+    <div className="inv-batch-change">
+      <div className="inv-batch-preview" aria-live="polite">
         {match && isNonnegativeInt(before) ? <>
           <small>{repeated ? "After prior lines" : "In stock"}</small>
-          <strong>{before}{item && <span className="sku-good" aria-label={" to " + after}>
+          <strong>{before}{item && <span className="inv-good" aria-label={" to " + after}>
             {" "}<Icon name="arrow" size={16} /> {after}
           </span>}</strong>
         </> : <small>{unknown ? "No stock change" : "Stock unavailable"}</small>}
       </div>
-      <label className="sku-batch-qty">Qty +
+      <label className="inv-batch-qty">Qty +
         <input type="text" inputMode="numeric" pattern="[0-9]*" placeholder="1–500"
           aria-label={"Quantity for " + label} aria-invalid={invalid} autoComplete="off"
           enterKeyHint="done" disabled={disabled} value={amount}
@@ -2230,7 +3167,7 @@ function ReceivingLine({ review, index, update, remove, disabled }) {
           onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
       </label>
     </div>
-    {(issue || invalid) && <small role="alert" className="sku-bad">
+    {(issue || invalid) && <small role="alert" className="inv-bad">
       {issue || "Enter a whole number from 1 to 500."}
     </small>}
   </article>;
@@ -2238,12 +3175,12 @@ function ReceivingLine({ review, index, update, remove, disabled }) {
 
 function AccessForm({ hasKey, save, label }) {
   const [draft, edit] = useState("");
-  return <form className="sku-stack" onSubmit={e => { e.preventDefault(); if (draft.trim()) save(draft.trim()); }}>
-    <label htmlFor="sku-access">{hasKey ? "Replace access key" : "Scanner access key"}</label>
-    <input id="sku-access" type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
-      placeholder="Paste SCANNER_KEY" value={draft} onChange={e => edit(e.target.value)} />
+  return <form className="inv-stack" onSubmit={e => { e.preventDefault(); if (draft.trim()) save(draft.trim()); }}>
+    <label htmlFor="inv-access">{hasKey ? "Replace access key" : "Access key"}</label>
+    <input id="inv-access" type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
+      placeholder="Paste access key" value={draft} onChange={e => edit(e.target.value)} />
     <small>Use the key from Apps Script · Project Settings. It stays in this tab for the session.</small>
-    <button type="submit" className="sku-primary" disabled={!draft.trim()}>{label}</button>
+    <button type="submit" className="inv-primary" disabled={!draft.trim()}>{label}</button>
   </form>;
 }
 
@@ -2333,36 +3270,36 @@ function BatchRestock({ source, accessKey, setAccess, online, openCard, beep, cl
   if (adding) return <Keypad onAdd={add} close={() => setAdding(false)} />;
   return <Panel title={single ? "Restock " + lines[0].sku : "Batch Restock"}
     close={close} locked={saving} focusRef={returning ? focus : undefined}>
-    <div className="sku-batch sku-stack">
-      {source.draft?.warning && <p role="alert" className="sku-warn">{source.draft.warning}</p>}
-      {missing && <div className="sku-stack" role="status">
-        {!canLookup && <p className="sku-warn">Offline. Reconnect for lookup or save this as a batch draft.</p>}
+    <div className="inv-batch inv-stack">
+      {source.draft?.warning && <p role="alert" className="inv-warn">{source.draft.warning}</p>}
+      {missing && <div className="inv-stack" role="status">
+        {!canLookup && <p className="inv-warn">Offline. Reconnect for lookup or save this as a batch draft.</p>}
         {loading && <p>Looking up {single ? lines[0].sku : "inventory"}…</p>}
-        {failure && <p className="sku-bad">{failure.message}</p>}
+        {failure && <p className="inv-bad">{failure.message}</p>}
         {needsKey ? <AccessForm hasKey={!!accessKey} label="Save & review"
           save={value => { setAccess(value); retry(n => n + 1); }} /> :
           failure && online && <button type="button" onClick={() => retry(n => n + 1)}>Retry lookup</button>}
       </div>}
       {!single && <>
-        <p className="sku-hint">{lines.length} / {MAX_LINES} lines · Check each SKU, destination and quantity.</p>
+        <p className="inv-hint">{lines.length} / {MAX_LINES} lines · Check each SKU, destination and quantity.</p>
         {review.map((r, i) => <ReceivingLine key={r.line.eventId} review={r} index={i} disabled={saving}
           update={change => update(r.line.eventId, change)} remove={() => update(r.line.eventId, null)} />)}
-        <button type="button" className="sku-batch-add" ref={focus}
+        <button type="button" className="inv-batch-add" ref={focus}
           disabled={saving || lines.length >= MAX_LINES} onClick={() => setAdding(true)}>
           + Add SKU manually
         </button>
-        <div className="sku-batch-summary sku-stack">
-          <p role="status" className={valid ? "sku-good" : "sku-hint"}>
+        <div className="inv-batch-summary inv-stack">
+          <p role="status" className={valid ? "inv-good" : "inv-hint"}>
             {valid ? summarize(items) : unresolved ? "Check " + unresolved +
               (unresolved === 1 ? " incomplete line." : " incomplete lines.") : "Add a SKU to begin."}
           </p>
-          {valid && !online && <small className="sku-warn">Confirmed batches sync when you reconnect.</small>}
-          <button type="button" className="sku-primary sku-confirm" disabled={saving || !valid} onClick={() => save(true)}>
+          {valid && !online && <small className="inv-warn">Confirmed batches sync when you reconnect.</small>}
+          <button type="button" className="inv-primary inv-confirm" disabled={saving || !valid} onClick={() => save(true)}>
             {saving ? "Saving…" : "Confirm Restock All"}
           </button>
         </div>
       </>}
-      {error && <p role="alert" className="sku-bad">{error}</p>}
+      {error && <p role="alert" className="inv-bad">{error}</p>}
       {lines.length > 0 && (!single || !loading) && <button type="button" disabled={saving} onClick={() => save(false)}>
         Save as batch draft
       </button>}
@@ -2370,7 +3307,7 @@ function BatchRestock({ source, accessKey, setAccess, online, openCard, beep, cl
   </Panel>;
 }
 
-function Connection({ sync, batches, hasKey, save, close, pendingFind, pendingQuery, warning, review, online }) {
+function Connection({ batches, hasKey, save, close, pendingFind, pendingQuery, warning, review, online }) {
   const [discard, setDiscard] = useState(null);
   const [error, setError] = useState("");
   async function remove(draft) {
@@ -2381,40 +3318,54 @@ function Connection({ sync, batches, hasKey, save, close, pendingFind, pendingQu
     } catch { setError("Could not remove this draft. Reopen the queue."); }
   }
   return <Panel title="Connection & queue" close={close}>
-    <div className="sku-stack">
-      {hasKey && <CatalogStatus hasKey={hasKey} online={online} />}
-      <p role="status"><strong>{batches.count ?? "—"} restock batches pending</strong></p>
-      {batches.head && <details>
-        <summary>Next batch · {summarize(batches.head.items)}</summary>
-        {batches.head.items.map(x => <p key={x.eventId}>{x.sku} · +{x.delta} ·
-          {x.logOnly ? " Log only" : " " + x.sheetName + " · Row " + x.row}<br />
-          <small>{x.eventId}</small></p>)}
-      </details>}
-      {batches.error && <p className="sku-warn" role="alert">{batches.error}</p>}
-      {batches.last && <small>Last confirmed batch · {summarize(batches.last.items)}</small>}
-      {batches.drafts.length > 0 && <section className="sku-stack sku-drafts">
-        <strong>Drafts · Review before sending</strong>
-        {batches.drafts.map(d => <div key={d.id} className="sku-stack">
-          {d.warning && <p className="sku-warn">{d.warning}</p>}
-          <small>{new Date(d.lines[0].capturedAt).toLocaleString()} · {d.lines.length} lines</small>
-          <div className="sku-batch-options">
-            <button type="button" onClick={() => review(d)}>Review {d.lines[0].sku}{d.lines.length > 1 && "…"}</button>
-            {discard === d.id ? <>
-              <button type="button" className="sku-bad" onClick={() => remove(d)}>Delete draft</button>
+    <div className="inv-stack">
+      {warning && <p className="inv-warn" role="alert">{warning}</p>}
+      {hasKey && <>
+        <CatalogStatus hasKey={hasKey} online={online} />
+        <p role="status"><strong>{batches.count ?? "—"} restock batches pending</strong></p>
+        {validBatch(batches.head?.items) && <details>
+          <summary>Next batch · {summarize(batches.head.items)}</summary>
+          {batches.head.items.map(x => <p key={x.eventId}>{x.sku} · +{x.delta} ·
+            {x.logOnly ? " Log only" : " " + x.sheetName + " · Row " + x.row}<br />
+            <small>{x.eventId}</small></p>)}
+        </details>}
+        {batches.error && <p className="inv-warn" role="alert">{batches.error}</p>}
+        {batches.last && <small>Last confirmed batch · {summarize(batches.last.items)}</small>}
+        {batches.drafts.length > 0 && <section className="inv-stack inv-drafts">
+          <strong>Drafts · Review before sending</strong>
+          {batches.drafts.map(d => <div key={d.id} className="inv-stack">
+            {d.warning && <p className="inv-warn">{d.warning}</p>}
+            <small>{new Date(d.lines[0].capturedAt).toLocaleString()} · {d.lines.length} lines</small>
+            <div className="inv-batch-options">
+              <button type="button" onClick={() => review(d)}>Review {d.lines[0].sku}{d.lines.length > 1 && "…"}</button>
+              {discard === d.id ? <>
+                <button type="button" className="inv-bad" onClick={() => remove(d)}>Delete draft</button>
+                <button type="button" onClick={() => setDiscard(null)}>Cancel</button>
+              </> : <button type="button" onClick={() => setDiscard(d.id)}>Discard</button>}
+            </div>
+          </div>)}
+        </section>}
+        {batches.quarantine.length > 0 && <section className="inv-stack inv-drafts">
+          <strong>Quarantined receiving batches</strong>
+          {batches.quarantine.map(item => <div key={item.seq} className="inv-stack">
+            <p className="inv-bad">{item.quarantine}</p>
+            <small>Batch {item.eventId} · Verify ScanLog before dismissing. This removes the local record only.</small>
+            {Array.isArray(item.items) && item.items.map((x, i) => <small key={i}>
+              {String(x?.sku || "Unknown SKU")} · {String(x?.eventId || "Missing event ID")}
+            </small>)}
+            {discard === item.seq ? <>
+              <button type="button" className="inv-bad" onClick={async () => {
+                try { await reviewQueueItem(item); setDiscard(null); batches.notify(); }
+                catch { setError("Could not dismiss this batch. Reopen the queue."); }
+              }}>Confirm dismissal</button>
               <button type="button" onClick={() => setDiscard(null)}>Cancel</button>
-            </> : <button type="button" onClick={() => setDiscard(d.id)}>Discard</button>}
-          </div>
-        </div>)}
-        {error && <p role="alert" className="sku-bad">{error}</p>}
-      </section>}
-      <p><strong>{sync.count ?? "—"} log scans pending</strong>
-        {sync.head && <span> · Next SKU {sync.head.sku}</span>}</p>
-      {sync.head && <small>Event {sync.head.eventId}</small>}
-      {(warning || sync.error) && <p className="sku-warn" role="alert">{warning || sync.error}</p>}
-      {sync.last && <p className="sku-hint">Last confirmed scan · {sync.last.sku}</p>}
-      {hasKey && <button type="button" disabled={sync.phase === "syncing" && batches.phase === "syncing"}
-        onClick={() => { sync.retry(); batches.retry(); }}>Retry sync</button>}
-      <p className="sku-hint">Keep this tab open to sync. Pending scans and confirmed batches stay in this browser until verified. Do not clear site data.</p>
+            </> : <button type="button" onClick={() => setDiscard(item.seq)}>Dismiss quarantined batch</button>}
+          </div>)}
+        </section>}
+        {error && <p role="alert" className="inv-bad">{error}</p>}
+        <button type="button" disabled={batches.phase === "syncing"} onClick={batches.retry}>Retry sync</button>
+        <p className="inv-hint">Confirmed batches stay on this device until verified. Keep this tab open to sync.</p>
+      </>}
       <AccessForm hasKey={hasKey} save={save}
         label={pendingFind ? "Save & find " + pendingFind : pendingQuery ? "Save & search" : "Save key"} />
       {hasKey && <button type="button" onClick={() => save("")}>Forget key</button>}
@@ -2426,27 +3377,56 @@ function getSessionKey() {
   try { return sessionStorage.getItem(SCOPE + ":key") || ""; } catch { return ""; }
 }
 
-export default function Scanner() {
+export default function ShopInventory() {
   const video = useRef(null), target = useRef(null), canvas = useRef(null);
   const task = useRef(null);
   const [key, setKey] = useState(getSessionKey);
+  const [activeTab, setActiveTab] = useState("catalog");
+  const [view, setView] = useState(initialBrowse);
+  const scroll = useRef(0);
   const [busy, setBusy] = useState("");
   const [panel, show] = useState(null);
   const [message, report] = useState(null);
   const [online, setOnline] = useState(() => navigator.onLine !== false);
   const sound = useFeedback();
-  const [query, setQuery] = useState("");
   const cache = useCatalog(key);
+  const rows = useSyncExternalStore(cache.subscribe, cache.rows);
+  const cart = usePickCart(cache, rows, key, online, sound.beep);
   const stock = useStock(key, sound.beep, cache);
   const markConfirmed = useCallback((id, warning) => {
     report(prev => prev?.id !== id ? prev : warning ?
       { text: warning + " Open the queue to review.", error: true } :
       { text: prev.summary + " · Confirmed by Sheets", saved: true });
   }, []);
-  const sync = useSync(key, sound.beep, markConfirmed, cache);
-  const batches = useSync(key, sound.beep, markConfirmed, cache, RECEIVING);
-  const camera = useCamera(video);
-  const reader = useReader();
+  const batches = useReceiving(key, sound.beep, markConfirmed, cache);
+  const camera = useCamera(video, activeTab === "scan");
+  const reader = useReader(activeTab === "scan");
+
+  useEffect(() => {
+    const original = document.title;
+    document.title = "Shop Inventory";
+    return () => { document.title = original; };
+  }, []);
+
+  function selectTab(tab) {
+    if (tab === activeTab) return;
+    // Ignore a late search or recognition result after leaving its screen.
+    // Cart writes and the receiving queue live above the tab boundary.
+    task.current?.abort();
+    task.current = null;
+    setBusy("");
+    report(null);
+    if (activeTab === "cart") cart.chooseReason(null);
+    setActiveTab(tab);
+  }
+
+  function connect() { show({ type: "sync" }); }
+  function openPart(item) {
+    if (task.current || !item) return;
+    report(null);
+    show({ type: "card", data: { action: "find", found: true, sku: item.sku,
+      matches: [item], truncated: false } });
+  }
 
   useEffect(() => {
     function update() { setOnline(navigator.onLine !== false); }
@@ -2480,8 +3460,13 @@ export default function Scanner() {
       if (value) sessionStorage.setItem(SCOPE + ":key", value);
       else sessionStorage.removeItem(SCOPE + ":key");
     } catch { /* The in-memory key still works for this page. */ }
+    if (value !== key) {
+      cart.chooseReason(null);
+      setView(initialBrowse);
+      scroll.current = 0;
+    }
     setKey(value);
-    if (value === key) { sync.retry(); batches.retry(); void cache.refresh(true); }
+    if (value === key) { batches.retry(); void cache.refresh(true); }
   }
   function saveKey(value) {
     setAccess(value);
@@ -2569,47 +3554,54 @@ export default function Scanner() {
     starting: "Starting camera…", denied: "Allow camera access or use manual entry.",
     stopped: "Camera paused. Tap to restart.", unavailable: "Camera unavailable. Check HTTPS and permissions.",
   }[camera.state];
-  const pendingCount = sync.count === null || batches.count === null ? null : sync.count + batches.count;
-  const phases = [sync.phase, batches.phase];
-  const paused = phases.includes("paused");
-  const drafts = batches.drafts.length;
-  const syncTitle = !key ? "Connect" : paused ? "Check sync" : !online ? "Offline"
-    : phases.includes("waiting") ? "Retrying" : phases.includes("syncing") ? "Syncing"
+  const pendingCount = key ? batches.count : 0;
+  const paused = !!key && batches.phase === "paused";
+  const drafts = key ? batches.drafts.length : 0;
+  const quarantine = key ? batches.quarantine.length : 0;
+  const syncTitle = !key ? "Connect" : paused || quarantine ? "Check sync" : !online ? "Offline"
+    : batches.phase === "waiting" ? "Retrying" : batches.phase === "syncing" ? "Syncing"
     : pendingCount === null ? "Queue" : pendingCount ? "Pending" : drafts ? "Drafts" : "Queue empty";
-  const warning = !online || !key || paused || phases.includes("waiting") || drafts > 0;
+  const warning = !online || !key || paused || batches.phase === "waiting" || drafts > 0 || quarantine > 0;
   return (
     <CatalogContext.Provider value={cache}>
-    <main className="sku-app" onClickCapture={sound.unlock}>
-      <header className="sku-bar">
-        <div className="sku-brand-stack">
-          <span className="sku-brand"><Icon name="scan" size={25} />SKU Scanner</span>
-          {key && <CatalogStatus compact hasKey online={online} />}
+    <PickContext.Provider value={{ ...cart, activeTab }}>
+    <main className="inv-app" data-tab={activeTab} onClickCapture={sound.unlock}>
+      <header className="inv-bar">
+        <div className="inv-brand-stack">
+          <span className="inv-brand"><Icon name={activeTab} size={24} />Shop Inventory</span>
+          <CatalogStatus compact hasKey={!!key} online={online} />
         </div>
-        <button type="button" className={"sku-sync" + (warning ? " sku-warn" : "")}
-          disabled={!!busy} onClick={() => show({ type: "sync" })} aria-label={syncTitle + ". Connection and queue. " + (pendingCount ?? "Unknown") + " pending, " + drafts + " drafts"}>
-          <Icon name="sync" size={17} />{syncTitle}{!!pendingCount && " · " + pendingCount}
+        <button type="button" className={"inv-sync" + (warning ? " inv-warn" : "")}
+          disabled={!!busy || cart.saving} onClick={connect} title="Connection &amp; queue"
+          aria-label={"Connection & queue. " + syncTitle + ". " + (pendingCount ?? "Unknown") + " pending, " + drafts + " drafts"}>
+          <Icon name="sync" size={17} />
+          <span className="inv-sync-label">Connection &amp; queue</span>
+          {warning || pendingCount || batches.phase === "syncing" ?
+            <span className="inv-sync-state">{syncTitle}{!!pendingCount && " · " + pendingCount}</span> : null}
         </button>
       </header>
 
-      <form className="sku-search" role="search" onSubmit={e => {
-        e.preventDefault();
-        if (task.current) return;
-        e.currentTarget.querySelector("input").blur();
-        void scan("search", query);
-      }}>
-        <input type="search" aria-label="Search inventory" placeholder="Part, model or bin"
-          value={query} onChange={e => setQuery(e.target.value)} disabled={!!busy}
-          autoComplete="off" autoCorrect="off" spellCheck={false} enterKeyHint="search" />
-        <button type="submit" aria-label="Search" disabled={!!busy || query.trim().length < 2}>
-          <Icon name="search" size={20} />Search
-        </button>
-      </form>
+      <ShopSearch key={activeTab + (key ? "-connected" : "-guest")} busy={busy} scan={scan} />
+      {activeTab !== "scan" && stock.warning && <button type="button" className="inv-warn" onClick={stock.reload}>
+        {stock.warning} Retry
+      </button>}
+      {activeTab !== "scan" && message && <p role="status" className={"inv-global-note " +
+        (message.error ? "inv-bad" : message.saved ? "inv-good" : "inv-hint")}>{message.text}</p>}
+      {activeTab !== "scan" && stock.pending && !stock.saving && <button type="button" className="inv-warn"
+        onClick={() => show({ type: "recover" })}>Check stock change · {stock.pending.sku}</button>}
+      {activeTab !== "cart" && cart.pending && !cart.saving && <button type="button" className="inv-warn"
+        onClick={() => selectTab("cart")}>Check pending cart changes</button>}
 
-      <section className="sku-camera" aria-label="Camera view">
+      {activeTab === "catalog" && <Catalog rows={rows} hasKey={!!key} online={online}
+        view={view} setView={setView} open={openPart} connect={connect} scroll={scroll} />}
+      {activeTab === "cart" && <PickCart online={online} hasKey={!!key} stock={stock} open={openPart}
+        connect={connect} browse={() => selectTab("catalog")} />}
+      {activeTab === "scan" && <>
+      <section className="inv-camera" aria-label="Camera view">
         <video ref={video} autoPlay playsInline muted aria-hidden="true" />
-        <div ref={target} className={"sku-target" + (busy === "restock" ? " is-wide" : busy ? " is-reading" : "")} aria-hidden="true" />
+        <div ref={target} className={"inv-target" + (busy === "restock" ? " is-wide" : busy ? " is-reading" : "")} aria-hidden="true" />
         <canvas hidden ref={canvas} />
-        <div className="sku-tools">
+        <div className="inv-tools">
           <button type="button" aria-pressed={!sound.muted} aria-label="Sound" onClick={sound.toggle}>
             <Icon name={sound.muted ? "mute" : "volume"} size={20} />{sound.muted ? "Muted" : "Sound"}
           </button>
@@ -2618,30 +3610,35 @@ export default function Scanner() {
             <Icon name="flash" size={20} />{camera.light ? "Light on" : "Torch"}
           </button>}
         </div>
-        {cameraNotice && <div className="sku-notice">
+        {cameraNotice && <div className="inv-notice">
           <span>{cameraNotice}</span>
           {camera.state !== "starting" && <button type="button" onClick={camera.restart}>Retry camera</button>}
         </div>}
       </section>
 
-      <footer className="sku-controls">
-        <div className="sku-result" role="status" aria-live="polite" aria-atomic="true">
-          <span className={message?.error ? "sku-bad" : message?.saved ? "sku-good" : message?.id ? "sku-warn" : ""}>
+      <footer className="inv-controls">
+        <div className="inv-result" role="status" aria-live="polite" aria-atomic="true">
+          <span className={message?.error ? "inv-bad" : message?.saved ? "inv-good" : message?.id ? "inv-warn" : ""}>
             {message?.text || (reader.state === "starting" ? "Preparing OCR…" : reader.state === "error" ?
               "OCR unavailable. Use manual entry." : "Find inside the box · Restock uses the full view")}
           </span>
         </div>
-        {paused && <p className="sku-bad">{batches.phase === "paused" ? batches.error : sync.error} Open the queue above.</p>}
-        {drafts > 0 && <button type="button" className="sku-warn" disabled={!!busy}
+        {stock.warning && <button type="button" className="inv-warn" onClick={stock.reload}>
+          {stock.warning} Retry
+        </button>}
+        {paused && <p className="inv-bad">{batches.error} Open the queue above.</p>}
+        {drafts > 0 && <button type="button" className="inv-warn" disabled={!!busy}
           onClick={() => show({ type: "sync" })}>Review drafts · {drafts}</button>}
-        {stock.pending && <button type="button" className="sku-warn" disabled={!!busy}
+        {stock.pending && <button type="button" className="inv-warn" disabled={!!busy}
           onClick={() => show({ type: "recover" })}>Check stock change · {stock.pending.sku}</button>}
         <Actions busy={busy} disabled={!!busy || !ready} run={scan} />
-        <div className="sku-secondary">
+        <div className="inv-secondary">
           <button type="button" disabled={!!busy} onClick={() => manual()}><Icon name="pad" size={19} />Manual entry</button>
           {reader.state === "error" && <button type="button" onClick={reader.retry}>Retry OCR</button>}
         </div>
       </footer>
+      </>}
+      <ShopNavigation activeTab={activeTab} select={selectTab} />
       {panel?.type === "manual" && <Keypad {...panel}
         startBatch={sku => receive(sku ? [{ sku }] : [], true)} close={close} busy={busy} run={scan} error={message?.error ? message.text : ""} />}
       {panel?.type === "batch" && <BatchRestock source={panel} accessKey={key} setAccess={setAccess}
@@ -2652,9 +3649,10 @@ export default function Scanner() {
         report({ text: receipt.sku + " · Stock change confirmed. " +
           (receipt.quantity === null ? "Look up again." : "In stock: " + receipt.quantity) });
       }} />}
-      {panel?.type === "sync" && <Connection sync={sync} batches={batches} online={online}
+      {panel?.type === "sync" && <Connection batches={batches} online={online}
         review={draft => show({ type: "batch", draft, lines: draft.lines })} hasKey={!!key} save={saveKey} close={close} pendingFind={panel.pendingFind} pendingQuery={panel.pendingQuery} warning={panel.warning} />}
     </main>
+    </PickContext.Provider>
     </CatalogContext.Provider>
   );
 }
