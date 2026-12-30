@@ -1,4 +1,4 @@
-// Shop Inventory 4.2.0 · React + Vite + Tesseract.js
+// Shop Inventory 4.2.1 · React + Vite + Tesseract.js
 // Pair with the 4.2 Apps Script and CSS. Only confirmed receiving slips auto-sync.
 // A pending cart is immutable. Check its IDs before explicit retry or cancellation.
 // The server closes cancelled IDs under the same lock as normal stock writes.
@@ -293,15 +293,22 @@ function cacheDatabase(name = CACHE_DB) {
   async function run(names, mode, work) {
     const db = await open();
     const tx = db.transaction(names, mode);
+    let timer;
     const done = new Promise((resolve, reject) => {
-      tx.oncomplete = resolve;
-      tx.onabort = () => reject(tx.error || new Error("Cache transaction aborted."));
+      timer = setTimeout(() => {
+        try { tx.abort(); } catch { /* Already finished. */ }
+        close();
+        reject(new Error("Storage timed out. Retry."));
+      }, 15000);
+      tx.oncomplete = () => { clearTimeout(timer); resolve(); };
+      tx.onabort = () => { clearTimeout(timer); reject(tx.error || new Error("Cache transaction aborted.")); };
     });
     try {
       const stores = Object.fromEntries(names.map(name => [name, tx.objectStore(name)]));
       const [value] = await Promise.all([work(stores), done]);
       return value;
     } catch (error) {
+      clearTimeout(timer);
       try { tx.abort(); } catch { /* Already finished. */ }
       await done.catch(() => {});
       throw error;
@@ -733,9 +740,7 @@ function createPhotoCache({ db, accessKey, owner, enabled, validKeys, patch, pub
       const jobs = queue.splice(0, PHOTO_BATCH_SIZE);
       const controller = new AbortController();
       occupied.set(slot, controller);
-      const run = () => navigator.locks?.request ?
-        navigator.locks.request(CACHE_DB + ":photo:" + slot,
-          { signal: controller.signal }, () => download(jobs, controller)) : download(jobs, controller);
+      const run = () => download(jobs, controller);
       Promise.resolve().then(run).catch(error => {
         if (jobs[0].generation !== generation || !enabled()) return;
         rejected(error);
@@ -1412,7 +1417,7 @@ function useFeedback() {
   function toggle() {
     silent.current = !silent.current;
     setMuted(silent.current);
-    try { localStorage.setItem("sku:muted", String(silent.current)); } catch { /* Optional. */ }
+    try { localStorage.setItem("shop-inventory:muted", String(silent.current)); } catch { /* Optional. */ }
     if (!silent.current) unlock();
   }
   useEffect(() => () => {
@@ -2433,15 +2438,7 @@ function usePickCart(cache, rows, accessKey, online, beep) {
     setSaving(true);
     setNotice(null);
     try {
-      // Keep another tab from checking a submission while its POST is in
-      // flight. IndexedDB still enforces the revision check without Web Locks.
-      if (navigator.locks?.request) {
-        await navigator.locks.request(PICK_DB + ":submit", { ifAvailable: true }, lock => {
-          if (lock) return send(checking, settle);
-          dirty.current = true;
-          warn("Another tab is confirming this cart. Wait for it to finish.");
-        });
-      } else await send(checking, settle);
+      await send(checking, settle);
     } catch {
       dirty.current = true;
       warn("Could not open the cart. Review the saved items before trying again.");
