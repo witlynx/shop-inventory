@@ -1,5 +1,5 @@
-// Shop Inventory 4.2.1 · React + Vite + Tesseract.js
-// Pair with the 4.2 Apps Script and CSS. Only confirmed receiving slips auto-sync.
+// Shop Inventory 4.3.0 · React + Vite + Tesseract.js
+// Pair with the 4.3 Apps Script. Only confirmed receiving slips auto-sync.
 // A pending cart is immutable. Check its IDs before explicit retry or cancellation.
 // The server closes cancelled IDs under the same lock as normal stock writes.
 // Each catalog row carries its latest server stockSeq, including on disk.
@@ -9,6 +9,8 @@ import { createWorker, PSM } from "tesseract.js";
 import "./ShopInventory.css";
 
 const ENDPOINT = import.meta.env.VITE_GOOGLE_SCRIPT_URL;
+const DEFAULT_CATALOG_NAME = "Shop Inventory";
+const catalogTitle = value => (typeof value === "string" && value.trim()) || DEFAULT_CATALOG_NAME;
 
 const SCOPE = "inv-scanner:v1:" + ENDPOINT;
 const REVIEW_BELOW = 80; // Pilot setting, not a probability. Tune with real labels.
@@ -176,7 +178,7 @@ async function request(fields, key, controller) {
       throw problem("Update the Apps Script deployment.", "PROTOCOL");
     }
     if (fields.action !== "photos_batch" && !validSequence(data.stockSeq)) {
-      throw problem("Deploy Shop Inventory 4.2 before updating stock.", "PROTOCOL");
+      throw problem("Deploy Shop Inventory 4.3 before updating stock.", "PROTOCOL");
     }
     return data;
   } catch (error) {
@@ -234,10 +236,10 @@ async function batchLookup(skus, key, job) {
   return choices;
 }
 
-// This database contains disposable read data only. Never store SCANNER_KEY here.
+// This database contains disposable read data only. Never store ACCESS_KEY here.
 const CACHE_DB = SCOPE + ":catalog:v1";
 const CATALOG_TTL = 15 * 60 * 1000;
-const PHOTO_LIMIT = 3; // Concurrent HTTP batches, including across tabs with Web Locks.
+const PHOTO_LIMIT = 3; // Concurrent HTTP batches per tab.
 const PHOTO_BATCH_SIZE = 15;
 const PHOTO_BATCH_DELAY = 40;
 const PHOTO_RESERVE = 8 * 1024 * 1024;
@@ -453,7 +455,7 @@ function decodePhoto(data, item) {
     Number(data.row) !== Number(item.row) ||
     String(data.sku ?? "") !== String(item.sku ?? "") ||
     data.imageUrl !== photoUrl(item) ||
-    !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(data.mimeType) ||
+    !["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"].includes(data.mimeType) ||
     !Number.isSafeInteger(data.byteSize) ||
     data.byteSize < 12 ||
     data.byteSize > 512 * 1024 ||
@@ -788,9 +790,10 @@ function createCatalog(accessKey) {
   const db = cacheDatabase(), listeners = new Set();
   let active = false, owner = "", denied = false, memory = null, channel;
   let current = null, loading = null, nextAttempt = 0, serial = 0, lastRevision;
-  let retryTimer, interval, memoryOnly = false;
+  let retryTimer, interval, memoryOnly = false, needsCatalogUpgrade = false;
   const replayJobs = new Set();
-  let state = { count: 0, time: 0, rows: null, syncing: false, hydrating: !!accessKey, error: "",
+  let state = { catalogName: DEFAULT_CATALOG_NAME, count: 0, time: 0, rows: null,
+    syncing: false, hydrating: !!accessKey, error: "",
     photoCount: 0, photoBytes: 0, photoError: "", clearing: false };
   function patch(values) {
     if (!active) return;
@@ -809,7 +812,11 @@ function createCatalog(accessKey) {
   function install(index, meta) {
     memory = index;
     lastRevision = meta.revision;
-    patch({ eligible: index.keys.size, count: index.count, time: meta.time, rows: index.rows.slice(), error: "" });
+    // Keep older snapshots searchable offline. Refresh their missing title
+    // and new photo sources as soon as a connection is available.
+    needsCatalogUpgrade = typeof meta.catalogName !== "string";
+    patch({ catalogName: catalogTitle(meta.catalogName), eligible: index.keys.size,
+      count: index.count, time: meta.time, rows: index.rows.slice(), error: "" });
   }
   function hint(error) {
     return error?.name === "QuotaExceededError" ?
@@ -836,7 +843,7 @@ function createCatalog(accessKey) {
       else {
         memory = null;
         lastRevision = undefined;
-        patch({ count: 0, time: 0, rows: null });
+        patch({ catalogName: DEFAULT_CATALOG_NAME, count: 0, time: 0, rows: null });
       }
     } catch (error) { patch({ error: hint(error) }); }
   }
@@ -868,7 +875,8 @@ function createCatalog(accessKey) {
       const built = buildIndex(data);
       if (serial !== start) { retrySoon(); return; }
       denied = false;
-      const snapshot = { owner, revision: makeId(), count: data.rows.length, time: Date.now(),
+      const snapshot = { owner, revision: makeId(), catalogName: catalogTitle(data.catalogName),
+        count: data.rows.length, time: Date.now(),
         stockSeq: data.stockSeq, syncedAt: data.syncedAt, index: data.index };
       try {
         if (!owner) throw new Error("Storage disabled");
@@ -913,7 +921,9 @@ function createCatalog(accessKey) {
   function auto() {
     if (!enabled() || document.hidden || navigator.onLine === false || loading || current) return;
     const now = Date.now(), age = now - state.time;
-    if (now >= nextAttempt && (!memory?.count || age >= CATALOG_TTL || age < 0)) void refresh();
+    if (now >= nextAttempt && (needsCatalogUpgrade || !memory?.count || age >= CATALOG_TTL || age < 0)) {
+      void refresh();
+    }
   }
   async function resume() {
     if (!active || document.hidden) return;
@@ -943,7 +953,7 @@ function createCatalog(accessKey) {
       current?.abort();
       photos.cancel();
     }
-    patch({ eligible: 0, count: 0, time: 0, rows: null, error: reason });
+    patch({ catalogName: DEFAULT_CATALOG_NAME, eligible: 0, count: 0, time: 0, rows: null, error: reason });
     if (owner) {
       void db.run(["meta"], "readwrite", async ({ meta }) => {
         const info = await idb(meta.get("snapshot"));
@@ -1096,6 +1106,7 @@ function createCatalog(accessKey) {
   }
   return {
     start, close, refresh, lookup, batch, confirmed, received, rejected, usable, photos,
+    catalogName: () => state.catalogName,
     rows: () => state.rows,
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     snapshot: () => state,
@@ -2464,8 +2475,7 @@ function usePickCart(cache, rows, accessKey, online, beep) {
       const verify = () => {
         if (!validPickResponse(data, items, checkOnly)) throw problem("Unmatched cart receipt.", "PROTOCOL");
       };
-      // A different tab may have reconciled an old review already. Do not
-      // send a settlement based on a stale UI even if Web Locks are missing.
+      // Check the durable revision in case another tab already reconciled this review.
       if (checking && (await cartRecord(db)).revision !== ticket.revision) {
         throw problem("Cart changed. Review the updated list.", "STALE");
       }
@@ -2851,9 +2861,9 @@ function ShopSearch({ busy, scan }) {
   );
 }
 
-function ShopNavigation({ activeTab, select }) {
+function ShopNavigation({ activeTab, select, catalogName }) {
   const cart = useContext(PickContext);
-  return <nav className="inv-tabs" aria-label="Shop Inventory">
+  return <nav className="inv-tabs" aria-label={catalogName}>
     {["catalog", "scan", "cart"].map(tab => <button type="button" key={tab}
       aria-current={activeTab === tab ? "page" : undefined} onClick={() => select(tab)}>
       <Icon name={tab} size={23} />
@@ -3387,6 +3397,7 @@ export default function ShopInventory() {
   const [online, setOnline] = useState(() => navigator.onLine !== false);
   const sound = useFeedback();
   const cache = useCatalog(key);
+  const catalogName = useSyncExternalStore(cache.subscribe, cache.catalogName);
   const rows = useSyncExternalStore(cache.subscribe, cache.rows);
   const cart = usePickCart(cache, rows, key, online, sound.beep);
   const stock = useStock(key, sound.beep, cache);
@@ -3401,9 +3412,9 @@ export default function ShopInventory() {
 
   useEffect(() => {
     const original = document.title;
-    document.title = "Shop Inventory";
+    document.title = catalogName;
     return () => { document.title = original; };
-  }, []);
+  }, [catalogName]);
 
   function selectTab(tab) {
     if (tab === activeTab) return;
@@ -3565,7 +3576,10 @@ export default function ShopInventory() {
     <main className="inv-app" data-tab={activeTab} onClickCapture={sound.unlock}>
       <header className="inv-bar">
         <div className="inv-brand-stack">
-          <span className="inv-brand"><Icon name={activeTab} size={24} />Shop Inventory</span>
+          <span className="inv-brand" title={catalogName}>
+            <Icon name={activeTab} size={24} />
+            <span className="inv-brand-name">{catalogName}</span>
+          </span>
           <CatalogStatus compact hasKey={!!key} online={online} />
         </div>
         <button type="button" className={"inv-sync" + (warning ? " inv-warn" : "")}
@@ -3635,7 +3649,7 @@ export default function ShopInventory() {
         </div>
       </footer>
       </>}
-      <ShopNavigation activeTab={activeTab} select={selectTab} />
+      <ShopNavigation activeTab={activeTab} select={selectTab} catalogName={catalogName} />
       {panel?.type === "manual" && <Keypad {...panel}
         startBatch={sku => receive(sku ? [{ sku }] : [], true)} close={close} busy={busy} run={scan} error={message?.error ? message.text : ""} />}
       {panel?.type === "batch" && <BatchRestock source={panel} accessKey={key} setAccess={setAccess}

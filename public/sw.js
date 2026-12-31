@@ -1,4 +1,4 @@
-const APP_CACHE = "shop-inventory-v4.2.0";
+const APP_CACHE = "shop-inventory-v4.3.0";
 
 self.addEventListener("install", () => {
   self.skipWaiting();

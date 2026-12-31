@@ -1,6 +1,6 @@
-/* Shop Inventory 4.2.0 · Scanner.jsx · React + Vite
+/* Shop Inventory 4.3.0 · ShopInventory.jsx · React + Vite
    Fixed app shell, independently scrolling panes and native dialogs.
-   Camera sizing below must match the OCR crop in Scanner.jsx. */
+   Camera sizing below must match the OCR crop in ShopInventory.jsx. */
 .inv-app {
   --bg: #0b1215;
   --panel: #111c20;
@@ -369,9 +369,9 @@
 .inv-thumb {
   position: relative;
   overflow: hidden;
-  background: #fff;
+  background: var(--surface);
 }
-.inv-photo { display: block; width: 100%; height: 100%; object-fit: contain; }
+.inv-photo { display: block; width: 100%; height: 100%; object-fit: cover; }
 .inv-image-frame, .inv-thumb .inv-photo, .inv-placeholder, .inv-zoom .inv-photo { position: absolute; inset: 0; }
 .inv-placeholder {
   display: grid;
@@ -460,7 +460,7 @@
   text-align: center;
 }
 .inv-app .inv-zoom {
-  background: #fff;
+  background: var(--surface);
   flex: none;
   width: clamp(90px, 27vw, 124px);
   aspect-ratio: 1;
@@ -485,6 +485,10 @@
   width: 100%;
   height: 38vh;
   height: min(38dvh, 360px);
+  background: var(--bg);
+}
+.inv-app .inv-zoom[aria-expanded="true"] .inv-photo {
+  object-fit: contain;
 }
 .inv-no-photo { width: 90px; color: var(--dim); font-size: .85rem; }
 
@@ -1202,6 +1206,7 @@
 
 .inv-app[data-tab] .inv-brand {
   display: flex;
+  max-width: 100%;
   align-items: center;
   font-weight: 750;
   font-size: clamp(17px, 4.9vw, 22px);
@@ -1209,6 +1214,16 @@
   gap: 7px;
   letter-spacing: -.035em;
   overflow-wrap: anywhere;
+}
+
+/* Long catalog names must leave room for the queue button and viewfinder. */
+.inv-brand-name {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
 }
 
 .inv-brand svg { color: var(--accent); }
